@@ -69,6 +69,7 @@ struct Row {
 
 const ROWS: &[Row] = &[
     Row { page: 0, title: "Server", desc: "IP address or name to ping", ctl: Ctl::Text(0) },
+    Row { page: 0, title: "Router", desc: "Empty finds it automatically", ctl: Ctl::Text(2) },
     Row { page: 0, title: "Check every", desc: "How often a ping is sent", ctl: Ctl::Slider(0) },
     Row { page: 0, title: "Slow above", desc: "Slower pings turn the dot amber", ctl: Ctl::Slider(1) },
     Row { page: 0, title: "Graph shows", desc: "How far back the graph goes", ctl: Ctl::Slider(2) },
@@ -102,12 +103,12 @@ struct State {
     drag: Option<usize>,  // slider being dragged
     value: [u32; 3],
     toggles: [bool; 5],
-    edits: [HWND; 2],
+    edits: [HWND; 3],
 }
 
 thread_local! {
     static ST: RefCell<State> = const {
-        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2], toggles: [false; 5], edits: [null_mut(); 2] })
+        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2], toggles: [false; 5], edits: [null_mut(); 3] })
     };
 }
 
@@ -407,6 +408,7 @@ unsafe fn apply(hwnd: HWND) {
         cfg.host = host;
     }
     cfg.vpn_match = edit_text(edits[1]);
+    cfg.router = edit_text(edits[2]);
     cfg.interval_s = value[0];
     cfg.warn_ms = value[1];
     cfg.graph_min = value[2];
@@ -621,8 +623,8 @@ pub unsafe fn open() {
     SendMessageW(hwnd, WM_SETICON, 0, icon as LPARAM);
     SendMessageW(hwnd, WM_SETICON, 1, icon as LPARAM);
 
-    let texts = [cfg.host.clone(), cfg.vpn_match.clone()];
-    let mut edits = [null_mut(); 2];
+    let texts = [cfg.host.clone(), cfg.vpn_match.clone(), cfg.router.clone()];
+    let mut edits = [null_mut(); 3];
     for (i, text) in texts.iter().enumerate() {
         edits[i] = CreateWindowExW(
             0,

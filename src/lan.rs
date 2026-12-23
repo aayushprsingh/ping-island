@@ -25,6 +25,7 @@ pub struct Lan {
     pub kind: &'static str, // "Wi-Fi" or "Ethernet"
     pub name: String,       // network name, e.g. "HomeWiFi" (empty if unknown)
     pub signal: Option<i32>, // Wi-Fi signal in dBm, e.g. -64 (None for Ethernet / unknown)
+    pub gateway: Option<Ipv4Addr>, // the router's address
 }
 
 /// Call once on the thread that uses `current()`.
@@ -32,8 +33,24 @@ pub fn init_thread() {
     unsafe { CoInitializeEx(null(), COINIT_MULTITHREADED as u32) };
 }
 
-/// The Wi-Fi or Ethernet adapter that leads to the internet (has a gateway), if any.
-fn active_adapter() -> Option<(&'static str, String)> {
+/// First IPv4 gateway (router) of an adapter.
+unsafe fn ipv4_gateway(a: &IP_ADAPTER_ADDRESSES_LH) -> Option<Ipv4Addr> {
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    let mut g = a.FirstGatewayAddress;
+    while !g.is_null() {
+        let sa = (*g).Address.lpSockaddr;
+        if !sa.is_null() && (*sa).sa_family == AF_INET {
+            let sin = &*(sa as *const SOCKADDR_IN);
+            return Some(Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr)));
+        }
+        g = (*g).Next;
+    }
+    None
+}
+
+/// The Wi-Fi or Ethernet adapter that leads to the internet (has a gateway), if any:
+/// (kind, adapter id, router address).
+fn active_adapter() -> Option<(&'static str, String, Option<Ipv4Addr>)> {
     let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     let mut size: u32 = 32 * 1024;
     for _ in 0..3 {
@@ -47,7 +64,7 @@ fn active_adapter() -> Option<(&'static str, String)> {
         if r != 0 {
             return None;
         }
-        let mut best: Option<(&'static str, String)> = None;
+        let mut best: Option<(&'static str, String, Option<Ipv4Addr>)> = None;
         let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
         while !p.is_null() {
             let a = unsafe { &*p };
@@ -55,9 +72,10 @@ fn active_adapter() -> Option<(&'static str, String)> {
                 let guid = unsafe { std::ffi::CStr::from_ptr(a.AdapterName as *const i8) }.to_string_lossy().to_string();
                 let label = unsafe { format!("{} {}", wstr(a.FriendlyName), wstr(a.Description)) }.to_lowercase();
                 let is_vpn = VPN_WORDS.iter().any(|w| label.contains(w));
+                let gw = unsafe { ipv4_gateway(a) };
                 match a.IfType {
-                    71 => return Some(("Wi-Fi", guid)), // Wi-Fi wins
-                    6 if !is_vpn && best.is_none() => best = Some(("Ethernet", guid)),
+                    71 => return Some(("Wi-Fi", guid, gw)), // Wi-Fi wins
+                    6 if !is_vpn && best.is_none() => best = Some(("Ethernet", guid, gw)),
                     _ => {}
                 }
             }
@@ -222,7 +240,7 @@ thread_local! {
 }
 
 pub fn current() -> Option<Lan> {
-    let (kind, guid) = active_adapter()?;
+    let (kind, guid, gateway) = active_adapter()?;
     let mut name = network_name(&guid).unwrap_or_default();
     if kind == "Wi-Fi" && !name.is_empty() {
         name = CLEANED.with(|c| {
@@ -234,5 +252,5 @@ pub fn current() -> Option<Lan> {
         });
     }
     let signal = if kind == "Wi-Fi" { wifi_rssi() } else { None };
-    Some(Lan { kind, name, signal })
+    Some(Lan { kind, name, signal, gateway })
 }

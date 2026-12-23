@@ -108,10 +108,12 @@ struct Config {
     alert_offline: bool, // notify when the internet goes down / comes back
     alert_slow: bool,    // notify when the ping stays slow for 30 s
     alert_windows: bool, // also send a Windows notification (hidden by Do not disturb)
+    router: String,      // router to ping; empty = the Wi-Fi's gateway
 }
 
 static CONFIG: Mutex<Config> =
-    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false });
+    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new() });
+static ROUTER_MS: AtomicI32 = AtomicI32::new(-2); // router ping: -2 = none, -1 = no reply, -3 = can't be pinged (VPN firewall / router ignores pings), else ms
 #[derive(Clone)]
 struct Alert {
     title: String,
@@ -237,6 +239,7 @@ fn load_config() {
                 "alert_offline" => cfg.alert_offline = v == "1",
                 "alert_slow" => cfg.alert_slow = v == "1",
                 "alert_windows" => cfg.alert_windows = v == "1",
+                "router" => cfg.router = v.into(),
                 _ => {}
             }
         }
@@ -262,9 +265,9 @@ fn apply_config(cfg: Config) {
 
 fn save_config(cfg: &Config) {
     let text = format!(
-        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\n",
+        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\n",
         cfg.host, cfg.interval_s, cfg.warn_ms, cfg.vpn_match, cfg.graph_min, cfg.bar_traffic as u8,
-        cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_windows as u8
+        cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_windows as u8, cfg.router
     );
     let _ = std::fs::write(config_path(), text);
 }
@@ -280,7 +283,7 @@ fn resolve(host: &str) -> Option<Ipv4Addr> {
     })
 }
 
-fn ping_once(icmp: HANDLE, host: &str) -> i32 {
+fn ping_once(icmp: HANDLE, host: &str, timeout_ms: u32) -> i32 {
     let Some(ip) = resolve(host) else { return -1 };
     let data = *b"pingwidget-probe";
     let mut reply = [0u64; 32]; // 256 bytes, enough for one reply + data
@@ -293,7 +296,7 @@ fn ping_once(icmp: HANDLE, host: &str) -> i32 {
             null(),
             reply.as_mut_ptr() as *mut c_void,
             size_of::<[u64; 32]>() as u32,
-            PING_TIMEOUT_MS,
+            timeout_ms,
         );
         let r = &*(reply.as_ptr() as *const ICMP_ECHO_REPLY);
         if n == 0 || r.Status != 0 {
@@ -550,9 +553,10 @@ fn ping_loop() {
     let icmp = unsafe { IcmpCreateFile() };
     lan::init_thread();
     let (mut fails, mut offline_alerted, mut slow_alerted) = (0u32, false, false);
+    let mut router_pingable = false; // the router has answered since it last ignored us
     loop {
         let cfg = CONFIG.lock().unwrap().clone();
-        let ms = if icmp == INVALID_HANDLE_VALUE { -1 } else { ping_once(icmp, &cfg.host) };
+        let ms = if icmp == INVALID_HANDLE_VALUE { -1 } else { ping_once(icmp, &cfg.host, PING_TIMEOUT_MS) };
         PING_MS.store(ms, Relaxed);
         {
             // Keep the longest span the graph can show, so changing the setting keeps old data.
@@ -564,11 +568,34 @@ fn ping_loop() {
                 h.pop_front();
             }
         }
+        // Router: the one we're told to use, else the Wi-Fi's gateway.
+        let lan_now = lan::current();
+        let router = if cfg.router.is_empty() { lan_now.as_ref().and_then(|l| l.gateway).map(|g| g.to_string()) } else { Some(cfg.router.clone()) };
+        *LAN.lock().unwrap() = lan_now;
+        let mut router_ms = match &router {
+            Some(r) => ping_once(icmp, r, 1000),
+            None => -2,
+        };
+        // No reply from the router while the internet works means the router can't be pinged
+        // from here (a VPN firewall blocking the local network, or a router that ignores pings).
+        // Then its silence says nothing when the internet goes down either.
+        if router_ms >= 0 {
+            router_pingable = true;
+        } else if router_ms == -1 && (ms >= 0 || !router_pingable) {
+            router_pingable = false;
+            router_ms = -3;
+        }
+        ROUTER_MS.store(router_ms, Relaxed);
         // Internet down / back.
         if ms < 0 {
             fails += 1;
             if fails == OFFLINE_AFTER && cfg.alert_offline {
-                alert("Internet is down".into(), format!("No reply from {} for {} pings in a row.", cfg.host, fails), BAD);
+                let text = match router_ms {
+                    r if r >= 0 => "Your router answers, so it's the internet provider or VPN.".to_string(),
+                    -1 => "Your router isn't answering either. Check the Wi-Fi or router.".to_string(),
+                    _ => format!("No reply from {} for {} pings in a row.", cfg.host, fails),
+                };
+                alert("Internet is down".into(), text, BAD);
                 offline_alerted = true;
             }
         } else {
@@ -590,7 +617,6 @@ fn ping_loop() {
                 slow_alerted = false;
             }
         }
-        *LAN.lock().unwrap() = lan::current();
         let found = detect_vpn(&cfg.vpn_match);
         {
             // A VPN that was up and is now gone counts as dropped until it is back
@@ -636,7 +662,15 @@ fn status() -> Status {
     let warn = CONFIG.lock().unwrap().warn_ms as i32;
     match PING_MS.load(Relaxed) {
         -2 => Status { color: WAITING, short: "...".into(), word: "Checking" },
-        -1 => Status { color: BAD, short: "offline".into(), word: "Offline" },
+        -1 => Status {
+            color: BAD,
+            short: "offline".into(),
+            word: match ROUTER_MS.load(Relaxed) {
+                r if r >= 0 => "No internet", // router fine, the problem is past it
+                -1 => "No router",
+                _ => "Offline",
+            },
+        },
         0 => Status { color: GOOD, short: "<1 ms".into(), word: "Good" },
         ms if ms > warn => Status { color: SLOW, short: format!("{ms} ms"), word: "Slow" },
         ms => Status { color: GOOD, short: format!("{ms} ms"), word: "Good" },
@@ -658,7 +692,13 @@ fn tooltip() -> String {
     if let Some(loc) = VPN_LOC.lock().unwrap().as_ref() {
         vpn = format!("{vpn} ({})", loc.place);
     }
-    format!("Ping {host}: {ping}\nVPN: {vpn}")
+    let router = match ROUTER_MS.load(Relaxed) {
+        -2 => "-".to_string(),
+        -3 => "can't be pinged (VPN firewall?)".to_string(),
+        -1 => "no reply".to_string(),
+        ms => format!("{ms} ms"),
+    };
+    format!("Ping {host}: {ping}\nRouter: {router}\nVPN: {vpn}")
 }
 
 // ---- GDI+ drawing ----
@@ -904,8 +944,16 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
         Some(l) => l.kind.to_string(),
         None => "No network".to_string(),
     };
-    let header_room = inner - chip_w - 8.0 * k - 26.0 * k;
+    let (router_text, router_color) = match ROUTER_MS.load(Relaxed) {
+        -2 => (String::new(), MUTED),
+        -3 => ("router \u{2013}".to_string(), MUTED), // can't be pinged from here
+        -1 => ("router \u{2715}".to_string(), BAD),
+        ms => (format!("router {} ms", ms.max(1)), MUTED),
+    };
+    let router_w = if router_text.is_empty() { 0.0 } else { g.text_width(&router_text, res.small) + 4.0 * k };
+    let header_room = inner - chip_w - 8.0 * k - 26.0 * k - router_w - 8.0 * k;
     let header_w = (g.text_width(&header, res.small) + 4.0 * k).min(header_room);
+    let mut after_x = pad + header_w + 4.0 * k;
     g.text(&header, res.small, pad, chip_y, header_w, chip_h, argb(MUTED, a), 0);
     // Wi-Fi signal: four small bars right after the name.
     if let Some(dbm) = LAN.lock().unwrap().as_ref().and_then(|l| l.signal) {
@@ -923,6 +971,10 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
             let color = if i < bars.max(1) { argb(lit, 0.85 * a) } else { argb(0xFFFFFF, 0.18 * a) };
             g.fill_round(x0 + i as f32 * (bw + gap), base - h, bw, h, 1.0 * k, color);
         }
+        after_x = x0 + 4.0 * (bw + gap) + 4.0 * k;
+    }
+    if !router_text.is_empty() {
+        g.text(&router_text, res.small, after_x + 4.0 * k, chip_y, router_w, chip_h, argb(router_color, a), 0);
     }
 
     // Big ping number with status dot and word.
