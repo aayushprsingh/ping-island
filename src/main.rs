@@ -70,6 +70,8 @@ const BAD: u32 = 0xEB4646;
 const WAITING: u32 = 0x8A8A94;
 const VPN_ON: u32 = GOOD; // connected
 const VPN_OFF: u32 = 0x6A6A74; // no VPN
+const VPN_INFO_BLUE: u32 = 0x6FA8FF; // download in the graph
+const UPLOAD_PURPLE: u32 = 0xB48CFF; // upload in the graph
 const VPN_DROPPED_COLOR: u32 = BAD; // dropped without being turned off (until reconnect or a click)
 
 // Adapter names that usually mean "this is a VPN" (lower case).
@@ -111,10 +113,12 @@ struct Config {
     router: String,      // router to ping; empty = the Wi-Fi's gateway
     dns_name: String,    // name looked up to check DNS works
     alert_dns: bool,     // notify when DNS stops / starts working
+    graph_view: u32,     // island graph: 0 = ping + traffic, 1 = ping, 2 = traffic (click the graph to switch)
 }
 
 static CONFIG: Mutex<Config> =
-    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true });
+    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, graph_view: 0 });
+static TRAFFIC: Mutex<VecDeque<(Instant, u64, u64)>> = Mutex::new(VecDeque::new()); // (when, up B/s, down B/s), every second
 static DNS_DOWN: AtomicBool = AtomicBool::new(false); // lookups failing while the ping works
 static ROUTER_MS: AtomicI32 = AtomicI32::new(-2); // router ping: -2 = none, -1 = no reply, -3 = can't be pinged (VPN firewall / router ignores pings), else ms
 #[derive(Clone)]
@@ -246,6 +250,7 @@ fn load_config() {
                 "router" => cfg.router = v.into(),
                 "dns_name" if !v.is_empty() => cfg.dns_name = v.into(),
                 "alert_dns" => cfg.alert_dns = v == "1",
+                "graph_view" => cfg.graph_view = v.parse().unwrap_or(0).min(2),
                 _ => {}
             }
         }
@@ -271,10 +276,10 @@ fn apply_config(cfg: Config) {
 
 fn save_config(cfg: &Config) {
     let text = format!(
-        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\n",
+        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\ngraph_view={}\n",
         cfg.host, cfg.interval_s, cfg.warn_ms, cfg.vpn_match, cfg.graph_min, cfg.bar_traffic as u8,
         cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_windows as u8, cfg.router,
-        cfg.dns_name, cfg.alert_dns as u8
+        cfg.dns_name, cfg.alert_dns as u8, cfg.graph_view
     );
     let _ = std::fs::write(config_path(), text);
 }
@@ -508,8 +513,18 @@ fn traffic_loop() {
         let secs = at.elapsed().as_secs_f64().max(0.1);
         at = Instant::now();
         if let (Some((d0, u0)), Some((d1, u1))) = (last, now) {
-            DOWN_BPS.store((d1.saturating_sub(d0) as f64 / secs) as u64, Relaxed);
-            UP_BPS.store((u1.saturating_sub(u0) as f64 / secs) as u64, Relaxed);
+            let down = (d1.saturating_sub(d0) as f64 / secs) as u64;
+            let up = (u1.saturating_sub(u0) as f64 / secs) as u64;
+            DOWN_BPS.store(down, Relaxed);
+            UP_BPS.store(up, Relaxed);
+            // Keep as much as the longest graph span, like the ping history.
+            let mut h = TRAFFIC.lock().unwrap();
+            let t = Instant::now();
+            h.push_back((t, up, down));
+            let keep = Duration::from_secs(GRAPH_MAX_MIN as u64 * 60);
+            while h.front().is_some_and(|(w, _, _)| t.duration_since(*w) > keep) {
+                h.pop_front();
+            }
         }
         last = now;
         unsafe { PostMessageW(MAIN_HWND.load(Relaxed) as HWND, WM_APP_TRAFFIC, 0, 0) };
@@ -886,6 +901,13 @@ impl Gfx {
         out.Width
     }
 
+    unsafe fn fill_poly(&self, pts: &[(f32, f32)], color: u32) {
+        let b = Self::brush(color);
+        let p: Vec<PointF> = pts.iter().map(|&(x, y)| PointF { X: x, Y: y }).collect();
+        GdipFillPolygon(self.0, b, p.as_ptr(), p.len() as i32, 0);
+        GdipDeleteBrush(b);
+    }
+
     /// Connected strokes with round ends and corners (for drawn icons).
     unsafe fn stroke(&self, pts: &[(f32, f32)], color: u32, width: f32) {
         let mut pen = null_mut();
@@ -1130,8 +1152,71 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     g.line(gx, gy + gh, gx + inner, gy + gh, argb(0xFFFFFF, 0.10 * a), k);
     let top = history.iter().copied().max().unwrap_or(0).max(cfg.warn_ms as i32) as f32 * 1.15;
     let step = inner / (GRAPH_BUCKETS - 1) as f32;
+    let (show_ping, show_traffic) = match cfg.graph_view {
+        1 => (true, false),
+        2 => (false, true),
+        _ => (true, true),
+    };
+
+    // Which view, top-left; traffic scale, top-right. Drawn first so the lines go over them.
+    let view_name = match cfg.graph_view {
+        1 => "Ping",
+        2 => "Traffic",
+        _ => "Ping + traffic",
+    };
+    g.text(view_name, res.small, gx, gy - 4.0 * k, inner / 2.0, 12.0 * k, argb(MUTED, 0.55 * a), 0);
+
+    if show_traffic {
+        // Average speed per bucket, scaled to the busiest moment in view.
+        let mut sums = vec![(0u64, 0u64, 0u32); GRAPH_BUCKETS];
+        for &(t, up, down) in TRAFFIC.lock().unwrap().iter() {
+            let age = now.duration_since(t).as_secs_f32();
+            if age > span {
+                continue;
+            }
+            let b = (((1.0 - age / span) * (GRAPH_BUCKETS - 1) as f32).round() as usize).min(GRAPH_BUCKETS - 1);
+            sums[b] = (sums[b].0 + up, sums[b].1 + down, sums[b].2 + 1);
+        }
+        let pts: Vec<(f32, u64, u64)> = sums
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.2 > 0)
+            .map(|(i, s)| (gx + i as f32 * step, s.0 / s.2 as u64, s.1 / s.2 as u64))
+            .collect();
+        let peak = pts.iter().map(|p| p.1.max(p.2)).max().unwrap_or(0).max(10 * 1024); // at least 10 KB/s
+        let tt = peak as f32 * 1.15;
+        let y_of = |v: u64| gy + gh - (v as f32 / tt).min(1.0) * gh;
+        let strong = if show_ping { 1.0 } else { 1.6 }; // bolder when it's the only thing shown
+        if pts.len() >= 2 {
+            // Download: soft filled area with a thin top edge.
+            let mut area: Vec<(f32, f32)> = vec![(pts[0].0, gy + gh)];
+            area.extend(pts.iter().map(|p| (p.0, y_of(p.2))));
+            area.push((pts[pts.len() - 1].0, gy + gh));
+            g.fill_poly(&area, argb(VPN_INFO_BLUE, 0.16 * strong * a));
+            let edge: Vec<(f32, f32)> = pts.iter().map(|p| (p.0, y_of(p.2))).collect();
+            g.stroke(&edge, argb(VPN_INFO_BLUE, 0.45 * strong * a), 1.0 * k);
+            // Upload: thin line.
+            let up: Vec<(f32, f32)> = pts.iter().map(|p| (p.0, y_of(p.1))).collect();
+            g.stroke(&up, argb(UPLOAD_PURPLE, 0.5 * strong * a), 1.0 * k);
+        }
+        // Legend + scale, right-aligned: "↓ ↑  top 1.8 MB/s" with the arrows in their line colours.
+        let (ly, lh) = (gy - 4.0 * k, 12.0 * k);
+        let scale = format!("top {}/s", speed(peak));
+        let sw = g.text_width(&scale, res.small) + 2.0 * k;
+        let aw = g.text_width("\u{2193}", res.small_bold) + 2.0 * k;
+        let mut x = gx + inner - sw;
+        g.text(&scale, res.small, x, ly, sw, lh, argb(MUTED, 0.75 * a), 0);
+        x -= aw + 4.0 * k;
+        g.text("\u{2191}", res.small_bold, x, ly, aw, lh, argb(UPLOAD_PURPLE, a), 0);
+        x -= aw;
+        g.text("\u{2193}", res.small_bold, x, ly, aw, lh, argb(VPN_INFO_BLUE, a), 0);
+    }
+
     let mut prev: Option<(f32, f32)> = None;
     for (i, bucket) in buckets.iter().enumerate() {
+        if !show_ping {
+            break;
+        }
         let Some(ms) = *bucket else { continue }; // no ping in this slice: the line carries on
         let x = gx + i as f32 * step;
         if ms < 0 {
@@ -1432,6 +1517,16 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             // A click on an alert card just closes it.
             if alert_on() {
                 dismiss_alert(hwnd);
+                return 0;
+            }
+            // A click on the island's graph switches ping + traffic / ping / traffic.
+            let k = scale();
+            let (cx, cy) = ((lp & 0xFFFF) as i16 as f32, ((lp >> 16) & 0xFFFF) as i16 as f32);
+            if f32::from_bits(ANIM.load(Relaxed)) >= 0.99 && cy >= 94.0 * k && cy <= 134.0 * k && cx >= 0.0 {
+                let mut cfg = CONFIG.lock().unwrap().clone();
+                cfg.graph_view = (cfg.graph_view + 1) % 3;
+                apply_config(cfg);
+                render(hwnd);
                 return 0;
             }
             // One click says "I turned the VPN off on purpose": red goes gray.
