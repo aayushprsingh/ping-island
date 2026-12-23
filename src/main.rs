@@ -6,6 +6,7 @@
 
 mod lan;
 mod settings;
+mod usage;
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -507,12 +508,16 @@ fn total_bytes() -> Option<(u64, u64)> {
 fn traffic_loop() {
     let mut last = total_bytes();
     let mut at = Instant::now();
+    let mut ticks = 0u32;
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let now = total_bytes();
         let secs = at.elapsed().as_secs_f64().max(0.1);
         at = Instant::now();
         if let (Some((d0, u0)), Some((d1, u1))) = (last, now) {
+            usage::SINCE_START_DOWN.store(d1, Relaxed);
+            usage::SINCE_START_UP.store(u1, Relaxed);
+            usage::add(d1.saturating_sub(d0), u1.saturating_sub(u0));
             let down = (d1.saturating_sub(d0) as f64 / secs) as u64;
             let up = (u1.saturating_sub(u0) as f64 / secs) as u64;
             DOWN_BPS.store(down, Relaxed);
@@ -527,6 +532,10 @@ fn traffic_loop() {
             }
         }
         last = now;
+        ticks += 1;
+        if ticks % 60 == 0 {
+            usage::save();
+        }
         unsafe { PostMessageW(MAIN_HWND.load(Relaxed) as HWND, WM_APP_TRAFFIC, 0, 0) };
     }
 }
@@ -1159,12 +1168,12 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     };
 
     // Which view, top-left; traffic scale, top-right. Drawn first so the lines go over them.
-    let view_name = match cfg.graph_view {
-        1 => "Ping",
-        2 => "Traffic",
-        _ => "Ping + traffic",
-    };
-    g.text(view_name, res.small, gx, gy - 4.0 * k, inner / 2.0, 12.0 * k, argb(MUTED, 0.55 * a), 0);
+    let used = usage::SINCE_START_DOWN.load(Relaxed) + usage::SINCE_START_UP.load(Relaxed);
+    let used_text = format!("Since PC start  {}", usage::size(used));
+    g.text(&used_text, res.small, gx, gy - 4.0 * k, inner / 2.0 + 10.0 * k, 12.0 * k, argb(MUTED, 0.75 * a), 0);
+    if !show_traffic {
+        g.text("ping only", res.small, gx + inner / 2.0, gy - 4.0 * k, inner / 2.0, 12.0 * k, argb(MUTED, 0.55 * a), 2);
+    }
 
     if show_traffic {
         // Average speed per bucket, scaled to the busiest moment in view.
@@ -1551,7 +1560,9 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             _ => {}
         },
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => render(hwnd),
+        WM_ENDSESSION => usage::save(), // Windows is shutting down / signing out
         WM_DESTROY => {
+            usage::save();
             Shell_NotifyIconW(NIM_DELETE, &tray_data(hwnd));
             PostQuitMessage(0);
         }
@@ -1615,6 +1626,7 @@ fn main() {
         SetTimer(hwnd, TIMER_WATCH, 1000, None);
         std::thread::spawn(ping_loop);
         std::thread::spawn(location_loop);
+        usage::load();
         std::thread::spawn(traffic_loop);
         std::thread::spawn(dns_loop);
 

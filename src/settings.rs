@@ -49,6 +49,7 @@ const PAGES: &[Page] = &[
     Page { name: "Bar", icon: 0xE7C4, color: 0xB48CFF, subtitle: "The small bar above the clock" },
     Page { name: "VPN", icon: 0xE72E, color: 0x6FA8FF, subtitle: "How the VPN is found" },
     Page { name: "Alerts", icon: 0xEA8F, color: SLOW, subtitle: "Pop up from the bar when something goes wrong" },
+    Page { name: "Data", icon: 0xE896, color: 0x6FA8FF, subtitle: "Data used over Wi-Fi and Ethernet" },
 ];
 
 #[derive(Clone, Copy)]
@@ -56,7 +57,7 @@ enum Ctl {
     Text(usize),   // index into State::edits
     Slider(usize), // index into SLIDERS / State::value
     Toggle(usize), // index into State::toggles
-    VpnInfo,       // read-only: what is connected right now
+    Info(usize),   // read-only text from info_text(): 0 = VPN found now, 1-3 = data used
     Button(&'static str), // a push button with this label (see press())
 }
 
@@ -82,7 +83,10 @@ const ROWS: &[Row] = &[
     Row { page: 3, title: "Windows notification too", desc: "Hidden by Do not disturb", ctl: Ctl::Toggle(4) },
     Row { page: 3, title: "Test alert", desc: "Send a sample notification now", ctl: Ctl::Button("Send test") },
     Row { page: 2, title: "VPN adapter", desc: "Empty finds it automatically", ctl: Ctl::Text(1) },
-    Row { page: 2, title: "Found now", desc: "", ctl: Ctl::VpnInfo },
+    Row { page: 2, title: "Found now", desc: "", ctl: Ctl::Info(0) },
+    Row { page: 4, title: "Since the PC started", desc: "", ctl: Ctl::Info(1) },
+    Row { page: 4, title: "Today", desc: "", ctl: Ctl::Info(2) },
+    Row { page: 4, title: "This month", desc: "", ctl: Ctl::Info(3) },
 ];
 
 struct SliderDef {
@@ -263,16 +267,32 @@ unsafe fn draw(g: &Gfx) {
         g.fill_round(x, y, w, h, 6.0 * k, argb(CARD, 1.0));
         g.stroke_round(x, y, w, h, 6.0 * k, argb(CARD_EDGE, 1.0));
         let text_w = match row.ctl {
-            Ctl::VpnInfo => w - 36.0 * k,
+            Ctl::Info(_) => w - 36.0 * k,
             _ => w - 290.0 * k,
         };
         let desc = match row.ctl {
-            Ctl::VpnInfo => vpn_summary(),
+            Ctl::Info(i) => info_text(i),
             _ => row.desc.to_string(),
         };
         g.text(row.title, f.body, x + 18.0 * k, y + 13.0 * k, text_w, 22.0 * k, argb(TEXT, 1.0), 0);
         g.text(&desc, f.desc, x + 18.0 * k, y + 35.0 * k, text_w, 20.0 * k, argb(MUTED, 1.0), 0);
         draw_control(g, j, row.ctl);
+    }
+}
+
+fn info_text(i: usize) -> String {
+    use usage::{line, SINCE_START_DOWN, SINCE_START_UP, USAGE};
+    match i {
+        1 => line(SINCE_START_DOWN.load(Relaxed), SINCE_START_UP.load(Relaxed)),
+        2 => {
+            let u = USAGE.lock().unwrap();
+            line(u.day_down, u.day_up)
+        }
+        3 => {
+            let u = USAGE.lock().unwrap();
+            line(u.month_down, u.month_up)
+        }
+        _ => vpn_summary(),
     }
 }
 
@@ -335,7 +355,7 @@ unsafe fn draw_control(g: &Gfx, j: usize, ctl: Ctl) {
                 circle(g, x + h / 2.0, y + h / 2.0, 5.0 * k, argb(SWITCH_OFF, 1.0));
             }
         }
-        Ctl::VpnInfo => {}
+        Ctl::Info(_) => {}
         Ctl::Button(label) => {
             let (x, y, w, h) = button_rect(j);
             let (x, y, w, h) = (x * k, y * k, w * k, h * k);
