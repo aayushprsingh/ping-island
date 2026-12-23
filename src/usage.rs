@@ -167,7 +167,12 @@ pub fn size(bytes: u64) -> String {
     }
 }
 
-/// "↓ 1.31 GB down  ·  ↑ 90 MB up"
+/// "↓ 1.31 GB down  ·  ↑ 90 MB up  ·  1.40 GB total" (the island shows the total)
 pub fn line(down: u64, up: u64) -> String {
-    format!("\u{2193} {} down  \u{00B7}  \u{2191} {} up", size(down), size(up))
+    format!(
+        "\u{2193} {} down  \u{00B7}  \u{2191} {} up  \u{00B7}  {} total",
+        size(down),
+        size(up),
+        size(down + up)
+    )
 }
