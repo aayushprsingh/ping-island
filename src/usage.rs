@@ -2,9 +2,13 @@
 // this month, which the widget adds up itself and saves in pingwidget-usage.ini
 // so they survive restarts. Only real Wi-Fi / Ethernet adapters are counted
 // (see total_bytes), so VPN traffic isn't counted twice.
+//
+// Traffic while the widget wasn't running is caught up at start: Windows'
+// counters run from when the PC started, and the file remembers how far into
+// them we had already counted for this start.
 
 use super::*;
-use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
 
 pub struct Usage {
     pub day: (u16, u16, u16), // year, month, day the "today" counts belong to
@@ -13,10 +17,22 @@ pub struct Usage {
     pub month: (u16, u16), // year, month
     pub month_down: u64,
     pub month_up: u64,
+    boot: u64,          // when the PC started (seconds since 1970), to tell one start from the next
+    counted_down: u64,  // how far into Windows' counters we have counted for that start
+    counted_up: u64,
 }
 
-pub static USAGE: Mutex<Usage> =
-    Mutex::new(Usage { day: (0, 0, 0), day_down: 0, day_up: 0, month: (0, 0), month_down: 0, month_up: 0 });
+pub static USAGE: Mutex<Usage> = Mutex::new(Usage {
+    day: (0, 0, 0),
+    day_down: 0,
+    day_up: 0,
+    month: (0, 0),
+    month_down: 0,
+    month_up: 0,
+    boot: 0,
+    counted_down: 0,
+    counted_up: 0,
+});
 pub static SINCE_START_DOWN: AtomicU64 = AtomicU64::new(0);
 pub static SINCE_START_UP: AtomicU64 = AtomicU64::new(0);
 
@@ -59,6 +75,9 @@ pub fn load() {
                 "month" if nums.len() == 2 => u.month = (nums[0], nums[1]),
                 "month_down" => u.month_down = n,
                 "month_up" => u.month_up = n,
+                "boot" => u.boot = n,
+                "counted_down" => u.counted_down = n,
+                "counted_up" => u.counted_up = n,
                 _ => {}
             }
         }
@@ -66,21 +85,70 @@ pub fn load() {
     roll(&mut u);
 }
 
-/// Adds the bytes moved in the last moment.
-pub fn add(down: u64, up: u64) {
+fn uptime_s() -> u64 {
+    (unsafe { GetTickCount64() }) / 1000
+}
+
+/// Seconds since local midnight, and since the 1st of this month.
+fn since_midnight_and_month_start() -> (u64, u64) {
+    let mut t = unsafe { zeroed::<SYSTEMTIME>() };
+    unsafe { GetLocalTime(&mut t) };
+    let today = t.wHour as u64 * 3600 + t.wMinute as u64 * 60 + t.wSecond as u64;
+    (today, (t.wDay as u64 - 1) * 86400 + today)
+}
+
+/// At start: adds what Windows counted while the widget wasn't running.
+/// `down`/`up` are Windows' counters now (bytes since the PC started).
+pub fn catch_up(down: u64, up: u64) {
     let mut u = USAGE.lock().unwrap();
     roll(&mut u);
-    u.day_down += down;
-    u.day_up += up;
-    u.month_down += down;
-    u.month_up += up;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let uptime = uptime_s();
+    let boot = now.saturating_sub(uptime);
+    let same_start = u.boot != 0 && boot.abs_diff(u.boot) < 120;
+    let (missed_down, missed_up) = if same_start && down >= u.counted_down && up >= u.counted_up {
+        // Same PC start: just the part we hadn't counted yet.
+        (down - u.counted_down, up - u.counted_up)
+    } else if u.boot == 0 {
+        // First run of this version: today's counts so far are already part of the counters.
+        (down.saturating_sub(u.day_down), up.saturating_sub(u.day_up))
+    } else {
+        // New PC start (or counters reset): everything since the start is new.
+        (down, up)
+    };
+    // Only add it where it surely belongs: the PC started today / this month.
+    let (since_midnight, since_month) = since_midnight_and_month_start();
+    if uptime <= since_midnight {
+        u.day_down += missed_down;
+        u.day_up += missed_up;
+    }
+    if uptime <= since_month {
+        u.month_down += missed_down;
+        u.month_up += missed_up;
+    }
+    u.boot = boot;
+    u.counted_down = down;
+    u.counted_up = up;
+}
+
+/// Adds the bytes moved in the last moment; `down`/`up` are Windows' counters now.
+pub fn add(down_delta: u64, up_delta: u64, down: u64, up: u64) {
+    let mut u = USAGE.lock().unwrap();
+    roll(&mut u);
+    u.day_down += down_delta;
+    u.day_up += up_delta;
+    u.month_down += down_delta;
+    u.month_up += up_delta;
+    u.counted_down = down;
+    u.counted_up = up;
 }
 
 pub fn save() {
     let u = USAGE.lock().unwrap();
     let text = format!(
-        "day={}-{:02}-{:02}\nday_down={}\nday_up={}\nmonth={}-{:02}\nmonth_down={}\nmonth_up={}\n",
-        u.day.0, u.day.1, u.day.2, u.day_down, u.day_up, u.month.0, u.month.1, u.month_down, u.month_up
+        "day={}-{:02}-{:02}\nday_down={}\nday_up={}\nmonth={}-{:02}\nmonth_down={}\nmonth_up={}\nboot={}\ncounted_down={}\ncounted_up={}\n",
+        u.day.0, u.day.1, u.day.2, u.day_down, u.day_up, u.month.0, u.month.1, u.month_down, u.month_up,
+        u.boot, u.counted_down, u.counted_up
     );
     let _ = std::fs::write(path(), text);
 }

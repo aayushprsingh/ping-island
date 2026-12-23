@@ -507,6 +507,12 @@ fn total_bytes() -> Option<(u64, u64)> {
 
 fn traffic_loop() {
     let mut last = total_bytes();
+    if let Some((d, u)) = last {
+        usage::catch_up(d, u); // what Windows counted while the widget wasn't running
+        usage::SINCE_START_DOWN.store(d, Relaxed);
+        usage::SINCE_START_UP.store(u, Relaxed);
+        usage::save();
+    }
     let mut at = Instant::now();
     let mut ticks = 0u32;
     loop {
@@ -517,7 +523,7 @@ fn traffic_loop() {
         if let (Some((d0, u0)), Some((d1, u1))) = (last, now) {
             usage::SINCE_START_DOWN.store(d1, Relaxed);
             usage::SINCE_START_UP.store(u1, Relaxed);
-            usage::add(d1.saturating_sub(d0), u1.saturating_sub(u0));
+            usage::add(d1.saturating_sub(d0), u1.saturating_sub(u0), d1, u1);
             let down = (d1.saturating_sub(d0) as f64 / secs) as u64;
             let up = (u1.saturating_sub(u0) as f64 / secs) as u64;
             DOWN_BPS.store(down, Relaxed);
