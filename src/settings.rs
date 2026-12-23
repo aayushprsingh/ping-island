@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 
 // ---- Look (logical pixels, colours 0xRRGGBB) ----
 const WIN_W: f32 = 760.0;
-const WIN_H: f32 = 508.0;
+const WIN_H: f32 = 584.0;
 const SIDEBAR_W: f32 = 232.0;
 const BG: u32 = 0x202020;
 const CARD: u32 = 0x2B2B2B;
@@ -70,12 +70,14 @@ struct Row {
 const ROWS: &[Row] = &[
     Row { page: 0, title: "Server", desc: "IP address or name to ping", ctl: Ctl::Text(0) },
     Row { page: 0, title: "Router", desc: "Empty finds it automatically", ctl: Ctl::Text(2) },
+    Row { page: 0, title: "DNS test name", desc: "Checks that websites load", ctl: Ctl::Text(3) },
     Row { page: 0, title: "Check every", desc: "How often a ping is sent", ctl: Ctl::Slider(0) },
     Row { page: 0, title: "Slow above", desc: "Slower pings turn the dot amber", ctl: Ctl::Slider(1) },
     Row { page: 0, title: "Graph shows", desc: "How far back the graph goes", ctl: Ctl::Slider(2) },
     Row { page: 1, title: "Upload and download", desc: "Show the speeds in the bar", ctl: Ctl::Toggle(0) },
     Row { page: 3, title: "VPN dropped", desc: "Drops, and reconnects", ctl: Ctl::Toggle(1) },
     Row { page: 3, title: "Internet down", desc: "Offline, and back online", ctl: Ctl::Toggle(2) },
+    Row { page: 3, title: "Websites not loading", desc: "DNS fails, and works again", ctl: Ctl::Toggle(5) },
     Row { page: 3, title: "Slow connection", desc: "Slow for 30 seconds in a row", ctl: Ctl::Toggle(3) },
     Row { page: 3, title: "Windows notification too", desc: "Hidden by Do not disturb", ctl: Ctl::Toggle(4) },
     Row { page: 3, title: "Test alert", desc: "Send a sample notification now", ctl: Ctl::Button("Send test") },
@@ -102,13 +104,13 @@ struct State {
     hover: Option<usize>, // hovered tab
     drag: Option<usize>,  // slider being dragged
     value: [u32; 3],
-    toggles: [bool; 5],
-    edits: [HWND; 3],
+    toggles: [bool; 6],
+    edits: [HWND; 4],
 }
 
 thread_local! {
     static ST: RefCell<State> = const {
-        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2], toggles: [false; 5], edits: [null_mut(); 3] })
+        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2], toggles: [false; 6], edits: [null_mut(); 4] })
     };
 }
 
@@ -409,6 +411,12 @@ unsafe fn apply(hwnd: HWND) {
     }
     cfg.vpn_match = edit_text(edits[1]);
     cfg.router = edit_text(edits[2]);
+    let dns_name = edit_text(edits[3]);
+    if dns_name.is_empty() {
+        SetWindowTextW(edits[3], wide(&cfg.dns_name).as_ptr()); // never leave it blank
+    } else {
+        cfg.dns_name = dns_name;
+    }
     cfg.interval_s = value[0];
     cfg.warn_ms = value[1];
     cfg.graph_min = value[2];
@@ -417,6 +425,7 @@ unsafe fn apply(hwnd: HWND) {
     cfg.alert_offline = toggles[2];
     cfg.alert_slow = toggles[3];
     cfg.alert_windows = toggles[4];
+    cfg.alert_dns = toggles[5];
     apply_config(cfg);
     InvalidateRect(hwnd, null(), 0);
 }
@@ -588,7 +597,7 @@ pub unsafe fn open() {
         s.hover = None;
         s.drag = None;
         s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min)];
-        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows];
+        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns];
     });
 
     let k = scale();
@@ -623,8 +632,8 @@ pub unsafe fn open() {
     SendMessageW(hwnd, WM_SETICON, 0, icon as LPARAM);
     SendMessageW(hwnd, WM_SETICON, 1, icon as LPARAM);
 
-    let texts = [cfg.host.clone(), cfg.vpn_match.clone(), cfg.router.clone()];
-    let mut edits = [null_mut(); 3];
+    let texts = [cfg.host.clone(), cfg.vpn_match.clone(), cfg.router.clone(), cfg.dns_name.clone()];
+    let mut edits = [null_mut(); 4];
     for (i, text) in texts.iter().enumerate() {
         edits[i] = CreateWindowExW(
             0,

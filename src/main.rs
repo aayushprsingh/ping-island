@@ -109,10 +109,13 @@ struct Config {
     alert_slow: bool,    // notify when the ping stays slow for 30 s
     alert_windows: bool, // also send a Windows notification (hidden by Do not disturb)
     router: String,      // router to ping; empty = the Wi-Fi's gateway
+    dns_name: String,    // name looked up to check DNS works
+    alert_dns: bool,     // notify when DNS stops / starts working
 }
 
 static CONFIG: Mutex<Config> =
-    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new() });
+    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true });
+static DNS_DOWN: AtomicBool = AtomicBool::new(false); // lookups failing while the ping works
 static ROUTER_MS: AtomicI32 = AtomicI32::new(-2); // router ping: -2 = none, -1 = no reply, -3 = can't be pinged (VPN firewall / router ignores pings), else ms
 #[derive(Clone)]
 struct Alert {
@@ -224,6 +227,7 @@ fn config_path() -> std::path::PathBuf {
 fn load_config() {
     let mut cfg = CONFIG.lock().unwrap();
     cfg.host = "8.8.8.8".into();
+    cfg.dns_name = "google.com".into();
     if let Ok(text) = std::fs::read_to_string(config_path()) {
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
@@ -240,6 +244,8 @@ fn load_config() {
                 "alert_slow" => cfg.alert_slow = v == "1",
                 "alert_windows" => cfg.alert_windows = v == "1",
                 "router" => cfg.router = v.into(),
+                "dns_name" if !v.is_empty() => cfg.dns_name = v.into(),
+                "alert_dns" => cfg.alert_dns = v == "1",
                 _ => {}
             }
         }
@@ -265,9 +271,10 @@ fn apply_config(cfg: Config) {
 
 fn save_config(cfg: &Config) {
     let text = format!(
-        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\n",
+        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\n",
         cfg.host, cfg.interval_s, cfg.warn_ms, cfg.vpn_match, cfg.graph_min, cfg.bar_traffic as u8,
-        cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_windows as u8, cfg.router
+        cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_windows as u8, cfg.router,
+        cfg.dns_name, cfg.alert_dns as u8
     );
     let _ = std::fs::write(config_path(), text);
 }
@@ -549,6 +556,55 @@ fn recent_avg(secs: u64) -> Option<i32> {
     if ok.is_empty() { None } else { Some(ok.iter().sum::<i32>() / ok.len() as i32) }
 }
 
+const DNS_EVERY_S: u64 = 15; // seconds between DNS checks while it works
+const DNS_RETRY_S: u64 = 5; // ... and while it's failing
+const DNS_DOWN_AFTER: u32 = 2; // failed lookups in a row before "DNS down"
+
+/// Looks the name up straight from the DNS server (not the cache or hosts file).
+fn dns_works(name: &str) -> bool {
+    use windows_sys::Win32::NetworkManagement::Dns::{
+        DnsFree, DnsFreeRecordList, DnsQuery_W, DNS_QUERY_BYPASS_CACHE, DNS_QUERY_NO_HOSTS_FILE, DNS_TYPE_A,
+    };
+    let mut records = null_mut();
+    let name = wide(name);
+    let r = unsafe {
+        DnsQuery_W(name.as_ptr(), DNS_TYPE_A, DNS_QUERY_BYPASS_CACHE | DNS_QUERY_NO_HOSTS_FILE, null_mut(), &mut records, null_mut())
+    };
+    if !records.is_null() {
+        unsafe { DnsFree(records as *const c_void, DnsFreeRecordList) };
+    }
+    r == 0
+}
+
+fn dns_loop() {
+    let mut fails = 0u32;
+    loop {
+        let cfg = CONFIG.lock().unwrap().clone();
+        let ping_ok = PING_MS.load(Relaxed) >= 0;
+        if dns_works(&cfg.dns_name) {
+            fails = 0;
+            if DNS_DOWN.swap(false, Relaxed) {
+                if cfg.alert_dns {
+                    alert("Websites load again".into(), "DNS lookups work again.".into(), GOOD);
+                }
+                unsafe { PostMessageW(MAIN_HWND.load(Relaxed) as HWND, WM_APP_UPDATE, 0, 0) };
+            }
+        } else if ping_ok {
+            // Only counts while the ping works; otherwise it's just "offline".
+            fails += 1;
+            if fails >= DNS_DOWN_AFTER && !DNS_DOWN.swap(true, Relaxed) {
+                if cfg.alert_dns {
+                    let text = "Ping works, but website names can't be looked up (DNS).";
+                    alert("Websites won't load".into(), text.into(), BAD);
+                }
+                unsafe { PostMessageW(MAIN_HWND.load(Relaxed) as HWND, WM_APP_UPDATE, 0, 0) };
+            }
+        }
+        let wait = if fails > 0 { DNS_RETRY_S } else { DNS_EVERY_S };
+        std::thread::sleep(Duration::from_secs(wait));
+    }
+}
+
 fn ping_loop() {
     let icmp = unsafe { IcmpCreateFile() };
     lan::init_thread();
@@ -671,6 +727,10 @@ fn status() -> Status {
                 _ => "Offline",
             },
         },
+        ms if ms >= 0 && DNS_DOWN.load(Relaxed) => {
+            let short = if ms == 0 { "<1 ms".into() } else { format!("{ms} ms") };
+            Status { color: BAD, short, word: "DNS down" }
+        }
         0 => Status { color: GOOD, short: "<1 ms".into(), word: "Good" },
         ms if ms > warn => Status { color: SLOW, short: format!("{ms} ms"), word: "Slow" },
         ms => Status { color: GOOD, short: format!("{ms} ms"), word: "Good" },
@@ -698,7 +758,8 @@ fn tooltip() -> String {
         -1 => "no reply".to_string(),
         ms => format!("{ms} ms"),
     };
-    format!("Ping {host}: {ping}\nRouter: {router}\nVPN: {vpn}")
+    let dns = if DNS_DOWN.load(Relaxed) { "\nDNS: not working" } else { "" };
+    format!("Ping {host}: {ping}\nRouter: {router}{dns}\nVPN: {vpn}")
 }
 
 // ---- GDI+ drawing ----
@@ -993,7 +1054,11 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
         word_w += jw + 6.0 * k;
     }
     let host_w = (w - pad - word_w - host_x).max(0.0);
-    g.text(&format!("to {}", cfg.host), res.small, host_x, row_y + 3.0 * k, host_w, row_h, argb(MUTED, a), 0);
+    let host_text = format!("to {}", cfg.host);
+    // Only when it fits whole: a cut-off "to..." says nothing.
+    if g.text_width(&host_text, res.small) <= host_w {
+        g.text(&host_text, res.small, host_x, row_y + 3.0 * k, host_w, row_h, argb(MUTED, a), 0);
+    }
 
     // VPN row: connection name in green, then a small protocol label.
     let (vpn_y, vpn_h) = (58.0 * k, 16.0 * k);
@@ -1456,6 +1521,7 @@ fn main() {
         std::thread::spawn(ping_loop);
         std::thread::spawn(location_loop);
         std::thread::spawn(traffic_loop);
+        std::thread::spawn(dns_loop);
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
