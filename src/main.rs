@@ -1,0 +1,1418 @@
+// Ping widget: a small glass pill above the taskbar clock that shows the ping
+// to a server (green = good, amber = slow, red = offline) and whether a VPN is
+// connected. Point at it and it opens into a bigger "island" with details.
+// Settings live in the tray icon (the taskbar's hidden icons).
+#![windows_subsystem = "windows"]
+
+mod lan;
+mod settings;
+
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::net::{Ipv4Addr, ToSocketAddrs};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use std::result::Result::Ok; // GDI+ also defines an `Ok`
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Graphics::GdiPlus::*;
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetAdaptersAddresses, IcmpCreateFile, IcmpSendEcho, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+    GAA_FLAG_SKIP_MULTICAST, ICMP_ECHO_REPLY, IP_ADAPTER_ADDRESSES_LH,
+};
+use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows_sys::Win32::Networking::WinHttp::{
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows_sys::Win32::UI::Shell::{
+    SHQueryUserNotificationState, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+// ---- Look and feel (logical pixels at 100% scaling, colours 0xRRGGBB) ----
+const PILL_W: f32 = 112.0;
+const PILL_TRAFFIC_W: f32 = 132.0; // extra bar width when it shows upload/download
+const PILL_PING_W: f32 = 58.0; // room for "1703 ms" in the bar
+const PILL_SPEED_W: f32 = 60.0; // room for each of "↑ 999 KB" / "↓ 1.2 MB"
+const PILL_H: f32 = 26.0;
+const ISLAND_W: f32 = 264.0;
+const ISLAND_H: f32 = 162.0;
+const ISLAND_RADIUS: f32 = 20.0;
+const MARGIN: f32 = 6.0; // gap between widget and the taskbar / screen edge
+const ANIM_MS: f32 = 180.0; // pill <-> island animation time
+const GRAPH_MAX_MIN: u32 = 30; // longest graph span the settings allow (minutes)
+const GRAPH_BUCKETS: usize = 90; // points drawn across the graph
+const PING_TIMEOUT_MS: u32 = 2000;
+// VPN location: looked up from the public IP while a VPN is connected.
+const LOCATION_HOST: &str = "ipinfo.io";
+const LOCATION_PATH: &str = "/json";
+const LOCATION_REFRESH_S: u64 = 120;
+
+const GLASS: u32 = 0x1C1C22;
+const GLASS_ALPHA: f32 = 0.92;
+const EDGE: u32 = 0xFFFFFF;
+const EDGE_ALPHA: f32 = 0.14;
+const TEXT: u32 = 0xF2F2F5;
+const MUTED: u32 = 0x9A9AA6;
+const GOOD: u32 = 0x3CCB6A;
+const SLOW: u32 = 0xF0AA28;
+const BAD: u32 = 0xEB4646;
+const WAITING: u32 = 0x8A8A94;
+const VPN_ON: u32 = GOOD; // connected
+const VPN_OFF: u32 = 0x6A6A74; // no VPN
+const VPN_DROPPED_COLOR: u32 = BAD; // dropped without being turned off (until reconnect or a click)
+
+// Adapter names that usually mean "this is a VPN" (lower case).
+const VPN_WORDS: &[&str] = &[
+    "vpn", "wireguard", "wintun", "tap-windows", "openvpn", "nordlynx", "tailscale", "zerotier", "anyconnect",
+    "fortinet", "forticlient", "globalprotect", "pangp", "juniper", "pulse secure", "sonicwall", "check point",
+    "openconnect", "proton", "mullvad", "expressvpn", "surfshark",
+];
+
+// ---- Messages and ids ----
+const WM_APP_UPDATE: u32 = WM_APP + 1;
+const WM_APP_TRAY: u32 = WM_APP + 2;
+const WM_APP_TRAFFIC: u32 = WM_APP + 3;
+const WM_APP_ALERT: u32 = WM_APP + 4;
+const TIMER_WATCH: usize = 1;
+const TIMER_ANIM: usize = 2;
+const TIMER_HOVER: usize = 3;
+const CLOSE_DELAY_MS: u32 = 300; // island stays open this long after the mouse leaves
+const TIMER_ALERT: usize = 4;
+const ALERT_SHOW_MS: u32 = 7000; // how long an alert card stays up (longer while the mouse is on it)
+const ALERT_H: f32 = 76.0; // alert card height (same width as the island)
+const ID_SETTINGS: usize = 1001;
+const ID_TOGGLE: usize = 1002;
+const ID_EXIT: usize = 1003;
+
+// ---- Shared state ----
+#[derive(Clone, PartialEq)]
+struct Config {
+    host: String,
+    interval_s: u32,
+    warn_ms: u32,
+    vpn_match: String,
+    graph_min: u32, // how far back the island graph goes
+    bar_traffic: bool, // show upload/download in the bar
+    alert_vpn: bool,     // notify when the VPN drops / comes back
+    alert_offline: bool, // notify when the internet goes down / comes back
+    alert_slow: bool,    // notify when the ping stays slow for 30 s
+    alert_windows: bool, // also send a Windows notification (hidden by Do not disturb)
+}
+
+static CONFIG: Mutex<Config> =
+    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false });
+#[derive(Clone)]
+struct Alert {
+    title: String,
+    text: String,
+    color: u32, // BAD / SLOW for problems, GOOD for "it's fine again"
+}
+static ALERTS: Mutex<Vec<Alert>> = Mutex::new(Vec::new()); // waiting to be shown by the UI thread
+static SHOWN_ALERT: Mutex<Option<Alert>> = Mutex::new(None); // the alert card on screen
+static MODE: AtomicU32 = AtomicU32::new(0); // f32 bits: expanded shape, 0 = island, 1 = alert card
+static PING_MS: AtomicI32 = AtomicI32::new(-2); // -2 = waiting, -1 = offline, else ms
+static HISTORY: Mutex<VecDeque<(Instant, i32)>> = Mutex::new(VecDeque::new()); // (when, ms or -1)
+#[derive(Clone)]
+struct Vpn {
+    name: String,   // connection name, e.g. "WindscribeOpenVPN"
+    protocol: Option<&'static str>, // e.g. "OpenVPN", "WireGuard"
+}
+static VPN_NAME: Mutex<Option<Vpn>> = Mutex::new(None); // Some when a VPN is up
+static LAN: Mutex<Option<lan::Lan>> = Mutex::new(None); // the Wi-Fi / Ethernet network we're on
+static VPN_DROPPED: AtomicBool = AtomicBool::new(false); // a connected VPN went away
+static VPN_LAST: Mutex<String> = Mutex::new(String::new()); // name of the VPN that dropped
+#[derive(Clone)]
+struct Location {
+    place: String, // e.g. "Amsterdam, NL"
+    ip: String,    // public IP the internet sees
+}
+static VPN_LOC: Mutex<Option<Location>> = Mutex::new(None);
+static UP_BPS: AtomicU64 = AtomicU64::new(0); // bytes per second
+static DOWN_BPS: AtomicU64 = AtomicU64::new(0);
+
+// Adapter name / driver keywords -> protocol label shown in the island (lower case).
+const PROTOCOLS: &[(&str, &str)] = &[
+    ("wireguard", "WireGuard"),
+    ("wintun", "WireGuard"),
+    ("nordlynx", "WireGuard"),
+    ("tailscale", "WireGuard"),
+    ("openvpn", "OpenVPN"),
+    ("tap-windows", "OpenVPN"),
+    ("ikev2", "IKEv2"),
+    ("l2tp", "L2TP"),
+    ("sstp", "SSTP"),
+    ("pptp", "PPTP"),
+    ("anyconnect", "AnyConnect"),
+    ("openconnect", "AnyConnect"),
+    ("globalprotect", "GlobalProtect"),
+    ("pangp", "GlobalProtect"),
+    ("fortinet", "FortiClient"),
+    ("forticlient", "FortiClient"),
+    ("zerotier", "ZeroTier"),
+];
+static KICK: AtomicBool = AtomicBool::new(false); // wake the ping thread early
+static WANT_VISIBLE: AtomicBool = AtomicBool::new(true);
+static HOVER: AtomicBool = AtomicBool::new(false);
+static OUTSIDE_MS: AtomicU32 = AtomicU32::new(0);
+static ANIM: AtomicU32 = AtomicU32::new(0); // f32 bits, 0 = pill, 1 = island
+static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+static SETTINGS_HWND: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static TRAY_ICON: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static TRAY_COLOR: AtomicU32 = AtomicU32::new(u32::MAX);
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static DPI: AtomicI32 = AtomicI32::new(96);
+
+fn scale() -> f32 {
+    DPI.load(Relaxed) as f32 / 96.0
+}
+fn s(v: i32) -> i32 {
+    v * DPI.load(Relaxed) / 96
+}
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+fn hinst() -> HINSTANCE {
+    unsafe { GetModuleHandleW(null()) }
+}
+fn colorref(c: u32) -> u32 {
+    (c >> 16 & 0xFF) | (c & 0xFF00) | (c & 0xFF) << 16
+}
+fn argb(c: u32, alpha: f32) -> u32 {
+    ((alpha.clamp(0.0, 1.0) * 255.0) as u32) << 24 | (c & 0xFFFFFF)
+}
+#[derive(PartialEq)]
+enum VpnState {
+    On,
+    Off,
+    Dropped,
+}
+fn vpn_state() -> VpnState {
+    if VPN_NAME.lock().unwrap().is_some() {
+        VpnState::On
+    } else if VPN_DROPPED.load(Relaxed) {
+        VpnState::Dropped
+    } else {
+        VpnState::Off
+    }
+}
+fn vpn_color() -> u32 {
+    match vpn_state() {
+        VpnState::On => VPN_ON,
+        VpnState::Off => VPN_OFF,
+        VpnState::Dropped => VPN_DROPPED_COLOR,
+    }
+}
+
+// ---- Config file (pingwidget.ini next to the exe) ----
+fn config_path() -> std::path::PathBuf {
+    std::env::current_exe().unwrap_or_default().with_file_name("pingwidget.ini")
+}
+
+fn load_config() {
+    let mut cfg = CONFIG.lock().unwrap();
+    cfg.host = "8.8.8.8".into();
+    if let Ok(text) = std::fs::read_to_string(config_path()) {
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let v = v.trim();
+            match k.trim() {
+                "host" if !v.is_empty() => cfg.host = v.into(),
+                "interval" => cfg.interval_s = v.parse().unwrap_or(2).clamp(1, 3600),
+                "warn" => cfg.warn_ms = v.parse().unwrap_or(150).clamp(1, 10000),
+                "vpn_match" => cfg.vpn_match = v.into(),
+                "graph" => cfg.graph_min = v.parse().unwrap_or(2).clamp(1, GRAPH_MAX_MIN),
+                "bar_traffic" => cfg.bar_traffic = v == "1",
+                "alert_vpn" => cfg.alert_vpn = v == "1",
+                "alert_offline" => cfg.alert_offline = v == "1",
+                "alert_slow" => cfg.alert_slow = v == "1",
+                "alert_windows" => cfg.alert_windows = v == "1",
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Makes new settings take effect: saves them and pings again straight away.
+fn apply_config(cfg: Config) {
+    let old = CONFIG.lock().unwrap().clone();
+    if cfg == old {
+        return;
+    }
+    save_config(&cfg);
+    let host_changed = cfg.host != old.host;
+    *CONFIG.lock().unwrap() = cfg;
+    if host_changed {
+        HISTORY.lock().unwrap().clear();
+        PING_MS.store(-2, Relaxed);
+    }
+    KICK.store(true, Relaxed);
+    unsafe { PostMessageW(MAIN_HWND.load(Relaxed) as HWND, WM_APP_UPDATE, 0, 0) };
+}
+
+fn save_config(cfg: &Config) {
+    let text = format!(
+        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\n",
+        cfg.host, cfg.interval_s, cfg.warn_ms, cfg.vpn_match, cfg.graph_min, cfg.bar_traffic as u8,
+        cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_windows as u8
+    );
+    let _ = std::fs::write(config_path(), text);
+}
+
+// ---- Network checks (run on a background thread) ----
+fn resolve(host: &str) -> Option<Ipv4Addr> {
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return Some(ip);
+    }
+    (host, 0).to_socket_addrs().ok()?.find_map(|a| match a.ip() {
+        std::net::IpAddr::V4(v4) => Some(v4),
+        _ => None,
+    })
+}
+
+fn ping_once(icmp: HANDLE, host: &str) -> i32 {
+    let Some(ip) = resolve(host) else { return -1 };
+    let data = *b"pingwidget-probe";
+    let mut reply = [0u64; 32]; // 256 bytes, enough for one reply + data
+    unsafe {
+        let n = IcmpSendEcho(
+            icmp,
+            u32::from_ne_bytes(ip.octets()),
+            data.as_ptr() as *const c_void,
+            data.len() as u16,
+            null(),
+            reply.as_mut_ptr() as *mut c_void,
+            size_of::<[u64; 32]>() as u32,
+            PING_TIMEOUT_MS,
+        );
+        let r = &*(reply.as_ptr() as *const ICMP_ECHO_REPLY);
+        if n == 0 || r.Status != 0 {
+            return -1;
+        }
+        r.RoundTripTime as i32
+    }
+}
+
+unsafe fn wstr(p: *const u16) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let mut len = 0;
+    while *p.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+}
+
+/// Drops protocol words from an adapter name, since the protocol has its own label:
+/// "WindscribeOpenVPN" -> "Windscribe". Keeps the name as it is if nothing would be left.
+fn clean_vpn_name(name: &str) -> String {
+    const WORDS: &[&str] = &["openvpn", "wireguard", "ikev2", "l2tp", "sstp", "pptp", "wintun"];
+    let mut out = name.to_string();
+    for w in WORDS {
+        while let Some(i) = out.to_ascii_lowercase().find(w) {
+            out.replace_range(i..i + w.len(), " ");
+        }
+    }
+    let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    let out = out.trim_matches(|c: char| " -_()".contains(c)).to_string();
+    if out.is_empty() { name.to_string() } else { out }
+}
+
+/// Returns the connected VPN adapter, if any.
+fn detect_vpn(matcher: &str) -> Option<Vpn> {
+    let needle = matcher.trim().to_lowercase();
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size: u32 = 16 * 1024;
+    for _ in 0..3 {
+        let mut buf = vec![0u64; size as usize / 8 + 1];
+        let r = unsafe {
+            GetAdaptersAddresses(0, flags, null(), buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH, &mut size)
+        };
+        if r == ERROR_BUFFER_OVERFLOW {
+            continue;
+        }
+        if r != 0 {
+            return None;
+        }
+        let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !p.is_null() {
+            let a = unsafe { &*p };
+            // Up, has an address, and not loopback (24) or a system tunnel like Teredo (131).
+            if a.OperStatus == IfOperStatusUp && !a.FirstUnicastAddress.is_null() && a.IfType != 24 && a.IfType != 131
+            {
+                let (friendly, desc) = unsafe { (wstr(a.FriendlyName), wstr(a.Description)) };
+                let name = format!("{friendly} {desc}").to_lowercase();
+                let hit = if needle.is_empty() {
+                    a.IfType == 23 /* PPP */ || a.IfType == 53 /* virtual */ || VPN_WORDS.iter().any(|w| name.contains(w))
+                } else {
+                    name.contains(&needle)
+                };
+                if hit {
+                    let mut protocol = PROTOCOLS.iter().find(|(k, _)| name.contains(k)).map(|(_, p)| *p);
+                    if protocol.is_none() && a.IfType == 23 {
+                        protocol = Some("Windows VPN"); // built-in VPN (PPP)
+                    }
+                    return Some(Vpn { name: clean_vpn_name(&friendly), protocol });
+                }
+            }
+            p = a.Next;
+        }
+        return None;
+    }
+    None
+}
+
+// ---- VPN location (HTTPS lookup of the public IP, own thread) ----
+fn http_get(host: &str, path: &str) -> Option<String> {
+    unsafe {
+        let session = WinHttpOpen(wide("PingWidget").as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0);
+        if session.is_null() {
+            return None;
+        }
+        WinHttpSetTimeouts(session, 5000, 5000, 5000, 5000);
+        let conn = WinHttpConnect(session, wide(host).as_ptr(), 443, 0);
+        let req = if conn.is_null() {
+            null_mut()
+        } else {
+            WinHttpOpenRequest(conn, wide("GET").as_ptr(), wide(path).as_ptr(), null(), null(), null(), WINHTTP_FLAG_SECURE)
+        };
+        let ok = !req.is_null()
+            && WinHttpSendRequest(req, null(), 0, null(), 0, 0, 0) != 0
+            && WinHttpReceiveResponse(req, null_mut()) != 0;
+        let mut body = Vec::new();
+        if ok {
+            let mut buf = [0u8; 4096];
+            loop {
+                let mut n = 0u32;
+                if WinHttpReadData(req, buf.as_mut_ptr() as *mut c_void, buf.len() as u32, &mut n) == 0 || n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&buf[..n as usize]);
+            }
+        }
+        for h in [req, conn, session] {
+            if !h.is_null() {
+                WinHttpCloseHandle(h);
+            }
+        }
+        if ok { String::from_utf8(body).ok() } else { None }
+    }
+}
+
+/// Reads a string value from flat JSON like {"city": "Amsterdam"}.
+fn json_str(body: &str, key: &str) -> Option<String> {
+    let rest = &body[body.find(&format!("\"{key}\""))? + key.len() + 2..];
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let value = &rest[..rest.find('"')?];
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn lookup_location() -> Option<Location> {
+    let body = http_get(LOCATION_HOST, LOCATION_PATH)?;
+    let country = json_str(&body, "country");
+    let city = json_str(&body, "city").or_else(|| json_str(&body, "region"));
+    let place = match (city, country) {
+        (Some(c), Some(k)) => format!("{c}, {k}"),
+        (Some(c), None) => c,
+        (None, Some(k)) => k,
+        (None, None) => return None,
+    };
+    Some(Location { place, ip: json_str(&body, "ip").unwrap_or_default() })
+}
+
+fn location_loop() {
+    let mut last: Option<String> = None; // VPN name we last looked up for
+    let mut next: Option<Instant> = None;
+    let mut since_change = 0;
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let current = VPN_NAME.lock().unwrap().as_ref().map(|v| v.name.clone());
+        if current != last {
+            // VPN connected, disconnected or switched: forget the old place.
+            last = current.clone();
+            *VPN_LOC.lock().unwrap() = None;
+            unsafe { PostMessageW(MAIN_HWND.load(Relaxed) as HWND, WM_APP_UPDATE, 0, 0) };
+            next = current.map(|_| Instant::now() + Duration::from_secs(3)); // let the tunnel settle
+            since_change = 0;
+        }
+        let Some(due) = next else { continue };
+        if Instant::now() < due {
+            continue;
+        }
+        let loc = lookup_location();
+        let found = loc.is_some();
+        if VPN_NAME.lock().unwrap().as_ref().map(|v| v.name.clone()) == last {
+            if found {
+                *VPN_LOC.lock().unwrap() = loc;
+            }
+            unsafe { PostMessageW(MAIN_HWND.load(Relaxed) as HWND, WM_APP_UPDATE, 0, 0) };
+        }
+        since_change += 1;
+        // Check again soon after a change (routes can lag), then every couple of minutes.
+        let wait = if !found { 30 } else if since_change == 1 { 20 } else { LOCATION_REFRESH_S };
+        next = Some(Instant::now() + Duration::from_secs(wait));
+    }
+}
+
+// ---- Upload / download speed (own thread, once a second) ----
+/// Total bytes received and sent by the real network adapters (Wi-Fi, Ethernet...).
+/// Virtual and filter adapters are skipped so VPN traffic isn't counted twice.
+fn total_bytes() -> Option<(u64, u64)> {
+    unsafe {
+        let mut table: *mut MIB_IF_TABLE2 = null_mut();
+        if GetIfTable2(&mut table) != 0 {
+            return None;
+        }
+        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        let (mut down, mut up) = (0u64, 0u64);
+        for r in rows {
+            let bits = r.InterfaceAndOperStatusFlags._bitfield;
+            let (hardware, filter) = (bits & 1 != 0, bits & 2 != 0);
+            if hardware && !filter && r.OperStatus == IfOperStatusUp && r.Type != 24 {
+                down += r.InOctets;
+                up += r.OutOctets;
+            }
+        }
+        FreeMibTable(table as *const c_void);
+        Some((down, up))
+    }
+}
+
+fn traffic_loop() {
+    let mut last = total_bytes();
+    let mut at = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let now = total_bytes();
+        let secs = at.elapsed().as_secs_f64().max(0.1);
+        at = Instant::now();
+        if let (Some((d0, u0)), Some((d1, u1))) = (last, now) {
+            DOWN_BPS.store((d1.saturating_sub(d0) as f64 / secs) as u64, Relaxed);
+            UP_BPS.store((u1.saturating_sub(u0) as f64 / secs) as u64, Relaxed);
+        }
+        last = now;
+        unsafe { PostMessageW(MAIN_HWND.load(Relaxed) as HWND, WM_APP_TRAFFIC, 0, 0) };
+    }
+}
+
+/// 200 KB, 1.4 MB (per second).
+fn speed(bps: u64) -> String {
+    let kb = bps as f64 / 1024.0;
+    if kb < 1000.0 { format!("{kb:.0} KB") } else { format!("{:.1} MB", kb / 1024.0) }
+}
+
+/// Queues a Windows notification (shown from the tray icon by the UI thread).
+fn alert(title: String, text: String, color: u32) {
+    ALERTS.lock().unwrap().push(Alert { title, text, color });
+    unsafe { PostMessageW(MAIN_HWND.load(Relaxed) as HWND, WM_APP_ALERT, 0, 0) };
+}
+
+const OFFLINE_AFTER: u32 = 3; // failed pings in a row before "Internet is down"
+const SLOW_FOR_S: u64 = 30; // average must stay above "Slow above" this long
+
+/// Jitter: average difference between back-to-back successful pings over the last `secs` seconds.
+fn jitter_ms(secs: u64) -> Option<i32> {
+    let h = HISTORY.lock().unwrap();
+    let now = Instant::now();
+    let ok: Vec<i32> =
+        h.iter().filter(|(t, m)| *m >= 0 && now.duration_since(*t).as_secs() <= secs).map(|(_, m)| *m).collect();
+    if ok.len() < 3 {
+        return None;
+    }
+    let total: i32 = ok.windows(2).map(|p| (p[1] - p[0]).abs()).sum();
+    Some(total / (ok.len() - 1) as i32)
+}
+
+/// Average ping over the last `secs` seconds, if there is that much history.
+fn recent_avg(secs: u64) -> Option<i32> {
+    let h = HISTORY.lock().unwrap();
+    let now = Instant::now();
+    if h.front().is_none_or(|(t, _)| now.duration_since(*t).as_secs() < secs) {
+        return None;
+    }
+    let ok: Vec<i32> =
+        h.iter().filter(|(t, m)| *m >= 0 && now.duration_since(*t).as_secs() <= secs).map(|(_, m)| *m).collect();
+    if ok.is_empty() { None } else { Some(ok.iter().sum::<i32>() / ok.len() as i32) }
+}
+
+fn ping_loop() {
+    let icmp = unsafe { IcmpCreateFile() };
+    lan::init_thread();
+    let (mut fails, mut offline_alerted, mut slow_alerted) = (0u32, false, false);
+    loop {
+        let cfg = CONFIG.lock().unwrap().clone();
+        let ms = if icmp == INVALID_HANDLE_VALUE { -1 } else { ping_once(icmp, &cfg.host) };
+        PING_MS.store(ms, Relaxed);
+        {
+            // Keep the longest span the graph can show, so changing the setting keeps old data.
+            let mut h = HISTORY.lock().unwrap();
+            let now = Instant::now();
+            h.push_back((now, ms));
+            let keep = Duration::from_secs(GRAPH_MAX_MIN as u64 * 60);
+            while h.front().is_some_and(|(t, _)| now.duration_since(*t) > keep) {
+                h.pop_front();
+            }
+        }
+        // Internet down / back.
+        if ms < 0 {
+            fails += 1;
+            if fails == OFFLINE_AFTER && cfg.alert_offline {
+                alert("Internet is down".into(), format!("No reply from {} for {} pings in a row.", cfg.host, fails), BAD);
+                offline_alerted = true;
+            }
+        } else {
+            fails = 0;
+            if offline_alerted {
+                offline_alerted = false;
+                alert("Internet is back".into(), format!("{} ms to {}", ms, cfg.host), GOOD);
+            }
+        }
+        // Slow for a while (once, until it has been fine for a while again).
+        if let Some(avg) = recent_avg(SLOW_FOR_S) {
+            if avg > cfg.warn_ms as i32 && !slow_alerted && fails == 0 {
+                slow_alerted = true;
+                if cfg.alert_slow {
+                    let text = format!("Ping averaged {avg} ms for {SLOW_FOR_S} seconds (limit {} ms).", cfg.warn_ms);
+                    alert("Connection is slow".into(), text, SLOW);
+                }
+            } else if avg <= cfg.warn_ms as i32 {
+                slow_alerted = false;
+            }
+        }
+        *LAN.lock().unwrap() = lan::current();
+        let found = detect_vpn(&cfg.vpn_match);
+        {
+            // A VPN that was up and is now gone counts as dropped until it is back
+            // or the user clicks the bar (we can't tell a failure from switching it off).
+            let mut current = VPN_NAME.lock().unwrap();
+            match (&*current, &found) {
+                (Some(old), None) => {
+                    *VPN_LAST.lock().unwrap() = old.name.clone();
+                    VPN_DROPPED.store(true, Relaxed);
+                    if cfg.alert_vpn {
+                        let text = "The VPN dropped. Turned it off yourself? Click the bar.";
+                        alert(format!("{} disconnected", old.name), text.into(), BAD);
+                    }
+                }
+                (None, Some(new)) => {
+                    if VPN_DROPPED.swap(false, Relaxed) && cfg.alert_vpn {
+                        alert(format!("{} reconnected", new.name), "The VPN is connected again.".into(), GOOD);
+                    }
+                }
+                (_, Some(_)) => VPN_DROPPED.store(false, Relaxed),
+                _ => {}
+            }
+            *current = found;
+        }
+        unsafe { PostMessageW(MAIN_HWND.load(Relaxed) as HWND, WM_APP_UPDATE, 0, 0) };
+
+        let mut waited = 0;
+        while waited < cfg.interval_s * 1000 && !KICK.swap(false, Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
+            waited += 100;
+        }
+    }
+}
+
+// ---- Status helpers ----
+struct Status {
+    color: u32,
+    short: String, // pill text, e.g. "23 ms"
+    word: &'static str,
+}
+
+fn status() -> Status {
+    let warn = CONFIG.lock().unwrap().warn_ms as i32;
+    match PING_MS.load(Relaxed) {
+        -2 => Status { color: WAITING, short: "...".into(), word: "Checking" },
+        -1 => Status { color: BAD, short: "offline".into(), word: "Offline" },
+        0 => Status { color: GOOD, short: "<1 ms".into(), word: "Good" },
+        ms if ms > warn => Status { color: SLOW, short: format!("{ms} ms"), word: "Slow" },
+        ms => Status { color: GOOD, short: format!("{ms} ms"), word: "Good" },
+    }
+}
+
+fn tooltip() -> String {
+    let host = CONFIG.lock().unwrap().host.clone();
+    let ping = match PING_MS.load(Relaxed) {
+        -2 => "checking...".to_string(),
+        -1 => "no reply".to_string(),
+        ms => format!("{ms} ms"),
+    };
+    let mut vpn = match VPN_NAME.lock().unwrap().as_ref() {
+        Some(v) => v.name.clone(),
+        None if VPN_DROPPED.load(Relaxed) => format!("{} dropped!", VPN_LAST.lock().unwrap()),
+        None => "off".to_string(),
+    };
+    if let Some(loc) = VPN_LOC.lock().unwrap().as_ref() {
+        vpn = format!("{vpn} ({})", loc.place);
+    }
+    format!("Ping {host}: {ping}\nVPN: {vpn}")
+}
+
+// ---- GDI+ drawing ----
+struct Res {
+    pill: *mut GpFont,
+    big: *mut GpFont,
+    small: *mut GpFont,
+    small_bold: *mut GpFont,
+    pill_small: *mut GpFont,
+    alert_title: *mut GpFont,
+    alert_body: *mut GpFont,
+    fmt: [*mut GpStringFormat; 4], // near, centre, far (vertically centred, one line); 3 = wrapped, from the top
+}
+unsafe impl Send for Res {}
+unsafe impl Sync for Res {}
+static RES: OnceLock<Res> = OnceLock::new();
+
+unsafe fn init_gdiplus() {
+    let mut token = 0usize;
+    let mut input: GdiplusStartupInput = zeroed();
+    input.GdiplusVersion = 1;
+    GdiplusStartup(&mut token, &input, null_mut());
+
+    let family = |name: &str| {
+        let mut f = null_mut();
+        if GdipCreateFontFamilyFromName(wide(name).as_ptr(), null_mut(), &mut f) != 0 {
+            GdipCreateFontFamilyFromName(wide("Segoe UI").as_ptr(), null_mut(), &mut f);
+        }
+        f
+    };
+    let regular = family("Segoe UI");
+    let semibold = family("Segoe UI Semibold");
+    let font = |fam: *mut GpFontFamily, px: f32| {
+        let mut f = null_mut();
+        GdipCreateFont(fam, px * scale(), 0, 2 /* pixels */, &mut f);
+        f
+    };
+    let fmt = |align: i32| {
+        let mut f = null_mut();
+        GdipCreateStringFormat(0x1000 /* no wrap */, 0, &mut f);
+        GdipSetStringFormatAlign(f, align);
+        GdipSetStringFormatLineAlign(f, 1);
+        GdipSetStringFormatTrimming(f, 3 /* ellipsis */);
+        f
+    };
+    let _ = RES.set(Res {
+        pill: font(semibold, 12.5),
+        big: font(semibold, 19.0),
+        small: font(regular, 10.0),
+        small_bold: font(semibold, 10.0),
+        pill_small: font(semibold, 11.5),
+        alert_title: font(semibold, 14.0),
+        alert_body: font(regular, 12.0),
+        fmt: [fmt(0), fmt(1), fmt(2), {
+            let mut f = null_mut();
+            GdipCreateStringFormat(0, 0, &mut f);
+            GdipSetStringFormatTrimming(f, 4 /* word ellipsis */);
+            f
+        }],
+    });
+}
+
+struct Gfx(*mut GpGraphics);
+
+impl Gfx {
+    unsafe fn brush(color: u32) -> *mut GpBrush {
+        let mut b = null_mut();
+        GdipCreateSolidFill(color, &mut b);
+        b as *mut GpBrush
+    }
+
+    unsafe fn round_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> *mut GpPath {
+        let d = (r * 2.0).min(w).min(h);
+        let mut p = null_mut();
+        GdipCreatePath(0, &mut p);
+        GdipAddPathArc(p, x, y, d, d, 180.0, 90.0);
+        GdipAddPathArc(p, x + w - d, y, d, d, 270.0, 90.0);
+        GdipAddPathArc(p, x + w - d, y + h - d, d, d, 0.0, 90.0);
+        GdipAddPathArc(p, x, y + h - d, d, d, 90.0, 90.0);
+        GdipClosePathFigure(p);
+        p
+    }
+
+    unsafe fn fill_round(&self, x: f32, y: f32, w: f32, h: f32, r: f32, color: u32) {
+        let (p, b) = (Self::round_path(x, y, w, h, r), Self::brush(color));
+        GdipFillPath(self.0, b, p);
+        GdipDeleteBrush(b);
+        GdipDeletePath(p);
+    }
+
+    unsafe fn stroke_round(&self, x: f32, y: f32, w: f32, h: f32, r: f32, color: u32) {
+        let p = Self::round_path(x, y, w, h, r);
+        let mut pen = null_mut();
+        GdipCreatePen1(color, scale(), 2, &mut pen);
+        GdipDrawPath(self.0, pen, p);
+        GdipDeletePen(pen);
+        GdipDeletePath(p);
+    }
+
+    /// A status dot with a soft glow around it.
+    unsafe fn dot(&self, cx: f32, cy: f32, r: f32, color: u32, alpha: f32) {
+        for (grow, a) in [(r * 1.9, 0.18), (r * 1.4, 0.30), (r, 1.0)] {
+            let b = Self::brush(argb(color, a * alpha));
+            GdipFillEllipse(self.0, b, cx - grow, cy - grow, grow * 2.0, grow * 2.0);
+            GdipDeleteBrush(b);
+        }
+    }
+
+    unsafe fn text(&self, t: &str, font: *mut GpFont, x: f32, y: f32, w: f32, h: f32, color: u32, align: usize) {
+        let res = RES.get().unwrap();
+        let t: Vec<u16> = t.encode_utf16().collect();
+        let rect = RectF { X: x, Y: y, Width: w, Height: h };
+        let b = Self::brush(color);
+        GdipDrawString(self.0, t.as_ptr(), t.len() as i32, font, &rect, res.fmt[align], b);
+        GdipDeleteBrush(b);
+    }
+
+    unsafe fn text_width(&self, t: &str, font: *mut GpFont) -> f32 {
+        let res = RES.get().unwrap();
+        let t: Vec<u16> = t.encode_utf16().collect();
+        let layout = RectF { X: 0.0, Y: 0.0, Width: 1000.0, Height: 100.0 };
+        let mut out: RectF = zeroed();
+        GdipMeasureString(self.0, t.as_ptr(), t.len() as i32, font, &layout, res.fmt[0], &mut out, null_mut(), null_mut());
+        out.Width
+    }
+
+    /// Connected strokes with round ends and corners (for drawn icons).
+    unsafe fn stroke(&self, pts: &[(f32, f32)], color: u32, width: f32) {
+        let mut pen = null_mut();
+        GdipCreatePen1(color, width, 2, &mut pen);
+        GdipSetPenStartCap(pen, 2 /* round */);
+        GdipSetPenEndCap(pen, 2);
+        GdipSetPenLineJoin(pen, 2 /* round */);
+        let p: Vec<PointF> = pts.iter().map(|&(x, y)| PointF { X: x, Y: y }).collect();
+        GdipDrawLines(self.0, pen, p.as_ptr(), p.len() as i32);
+        GdipDeletePen(pen);
+    }
+
+    unsafe fn line(&self, x1: f32, y1: f32, x2: f32, y2: f32, color: u32, width: f32) {
+        let mut pen = null_mut();
+        GdipCreatePen1(color, width, 2, &mut pen);
+        GdipDrawLine(self.0, pen, x1, y1, x2, y2);
+        GdipDeletePen(pen);
+    }
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+unsafe fn draw(g: &Gfx, w: f32, h: f32, e: f32) {
+    let k = scale();
+    let radius = lerp(PILL_H / 2.0, ISLAND_RADIUS, e) * k;
+    g.fill_round(0.5, 0.5, w - 1.0, h - 1.0, radius, argb(GLASS, GLASS_ALPHA));
+    g.stroke_round(0.5, 0.5, w - 1.0, h - 1.0, radius, argb(EDGE, EDGE_ALPHA));
+
+    let st = status();
+    let m = f32::from_bits(MODE.load(Relaxed));
+    if e < 0.5 {
+        draw_pill(g, w, h, &st, 1.0 - e * 2.0);
+    } else if m >= 0.5 {
+        draw_alert(g, w, (e * 2.0 - 1.0) * (m * 2.0 - 1.0));
+    } else {
+        draw_island(g, w, &st, (e * 2.0 - 1.0) * (1.0 - m * 2.0));
+    }
+}
+
+/// The alert card: coloured badge, title, and up to two lines of text.
+unsafe fn draw_alert(g: &Gfx, w: f32, a: f32) {
+    let Some(al) = SHOWN_ALERT.lock().unwrap().clone() else { return };
+    let k = scale();
+    let res = RES.get().unwrap();
+    let pad = 14.0 * k;
+    let (cx, cy, r) = (pad + 17.0 * k, ALERT_H * k / 2.0, 17.0 * k);
+    g.fill_round(cx - r, cy - r, r * 2.0, r * 2.0, r, argb(al.color, 0.22 * a));
+    let ink = argb(al.color, a);
+    if al.color == GOOD {
+        // Drawn check mark: short stroke down, long stroke up.
+        let pts = [(cx - 6.5 * k, cy + 0.5 * k), (cx - 2.0 * k, cy + 5.0 * k), (cx + 7.0 * k, cy - 5.0 * k)];
+        g.stroke(&pts, ink, 2.6 * k);
+    } else {
+        // Drawn "!": a bar and a dot.
+        g.stroke(&[(cx, cy - 7.5 * k), (cx, cy + 2.0 * k)], ink, 2.8 * k);
+        let d = 1.7 * k;
+        g.fill_round(cx - d, cy + 6.5 * k - d, d * 2.0, d * 2.0, d, ink);
+    }
+    let tx = cx + r + 12.0 * k;
+    let tw = w - tx - pad;
+    g.text(&al.title, res.alert_title, tx, 10.0 * k, tw, 22.0 * k, argb(TEXT, a), 0);
+    g.text(&al.text, res.alert_body, tx, 33.0 * k, tw, 34.0 * k, argb(0xB4B4C0, a), 3);
+}
+
+fn alert_on() -> bool {
+    SHOWN_ALERT.lock().unwrap().is_some()
+}
+
+unsafe fn draw_pill(g: &Gfx, w: f32, h: f32, st: &Status, a: f32) {
+    let k = scale();
+    let res = RES.get().unwrap();
+    let pad = 12.0 * k;
+    g.dot(pad + 3.5 * k, h / 2.0, 3.5 * k, st.color, a);
+    let ping_x = pad + 11.0 * k;
+    g.text(&st.short, res.pill, ping_x, 0.0, w - pad * 2.0, h, argb(TEXT, a), 0);
+    if CONFIG.lock().unwrap().bar_traffic {
+        // Fixed slots so the bar doesn't jiggle as the numbers change.
+        let up_x = ping_x + PILL_PING_W * k;
+        let down_x = up_x + PILL_SPEED_W * k;
+        let up = format!("\u{2191} {}", speed(UP_BPS.load(Relaxed)));
+        let down = format!("\u{2193} {}", speed(DOWN_BPS.load(Relaxed)));
+        g.text(&up, res.pill_small, up_x, 0.0, PILL_SPEED_W * k, h, argb(MUTED, a), 0);
+        g.text(&down, res.pill_small, down_x, 0.0, PILL_SPEED_W * k, h, argb(MUTED, a), 0);
+    }
+    let vpn_color = vpn_color();
+    g.text("VPN", res.pill_small, 0.0, 0.0, w - pad, h, argb(vpn_color, a), 2);
+}
+
+unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
+    let k = scale();
+    let res = RES.get().unwrap();
+    let pad = 14.0 * k;
+    let inner = w - pad * 2.0;
+    let cfg = CONFIG.lock().unwrap().clone();
+    let vpn = VPN_NAME.lock().unwrap().clone();
+
+    // Header: what we ping, and a VPN chip on the right.
+    let state = vpn_state();
+    let chip_text = match state {
+        VpnState::On => "VPN on",
+        VpnState::Off => "VPN off",
+        VpnState::Dropped => "VPN dropped",
+    };
+    let chip_w = g.text_width(chip_text, res.small_bold) + 12.0 * k;
+    let (chip_y, chip_h) = (11.0 * k, 17.0 * k);
+    let (chip_bg, chip_fg, chip_a) = match state {
+        VpnState::On => (VPN_ON, VPN_ON, 0.22),
+        VpnState::Off => (0xFFFFFF, MUTED, 0.08),
+        VpnState::Dropped => (VPN_DROPPED_COLOR, VPN_DROPPED_COLOR, 0.22),
+    };
+    g.fill_round(w - pad - chip_w, chip_y, chip_w, chip_h, chip_h / 2.0, argb(chip_bg, chip_a * a));
+    g.text(chip_text, res.small_bold, w - pad - chip_w, chip_y, chip_w, chip_h, argb(chip_fg, a), 1);
+    let header = match LAN.lock().unwrap().clone() {
+        Some(l) if !l.name.is_empty() => format!("{}  \u{00B7}  {}", l.kind, l.name),
+        Some(l) => l.kind.to_string(),
+        None => "No network".to_string(),
+    };
+    let header_room = inner - chip_w - 8.0 * k - 26.0 * k;
+    let header_w = (g.text_width(&header, res.small) + 4.0 * k).min(header_room);
+    g.text(&header, res.small, pad, chip_y, header_w, chip_h, argb(MUTED, a), 0);
+    // Wi-Fi signal: four small bars right after the name.
+    if let Some(dbm) = LAN.lock().unwrap().as_ref().and_then(|l| l.signal) {
+        let (bars, _) = lan::signal_bars(dbm);
+        let lit = match bars {
+            0 | 1 => BAD,
+            2 => SLOW,
+            _ => TEXT,
+        };
+        let (bw, gap, bh) = (3.0 * k, 1.5 * k, 10.0 * k);
+        let x0 = pad + header_w + 4.0 * k;
+        let base = chip_y + chip_h / 2.0 + bh / 2.0;
+        for i in 0..4u32 {
+            let h = bh * (i + 1) as f32 / 4.0;
+            let color = if i < bars.max(1) { argb(lit, 0.85 * a) } else { argb(0xFFFFFF, 0.18 * a) };
+            g.fill_round(x0 + i as f32 * (bw + gap), base - h, bw, h, 1.0 * k, color);
+        }
+    }
+
+    // Big ping number with status dot and word.
+    let (row_y, row_h) = (30.0 * k, 26.0 * k);
+    g.dot(pad + 4.0 * k, row_y + row_h / 2.0, 4.0 * k, st.color, a);
+    g.text(&st.short, res.big, pad + 13.0 * k, row_y, inner, row_h, argb(TEXT, a), 0);
+    g.text(st.word, res.small_bold, pad, row_y, inner, row_h, argb(st.color, a), 2);
+    // Which server the ping goes to, small and grey right after the number.
+    let host_x = pad + 13.0 * k + g.text_width(&st.short, res.big) + 4.0 * k;
+    let mut word_w = g.text_width(st.word, res.small_bold) + 10.0 * k;
+    if let Some(j) = jitter_ms(cfg.graph_min.max(1) as u64 * 60) {
+        // How much the ping jumps around (average change between pings).
+        let jt = format!("jitter {j} ms");
+        let jw = g.text_width(&jt, res.small) + 4.0 * k;
+        g.text(&jt, res.small, w - pad - word_w - jw, row_y + 3.0 * k, jw, row_h, argb(MUTED, a), 2);
+        word_w += jw + 6.0 * k;
+    }
+    let host_w = (w - pad - word_w - host_x).max(0.0);
+    g.text(&format!("to {}", cfg.host), res.small, host_x, row_y + 3.0 * k, host_w, row_h, argb(MUTED, a), 0);
+
+    // VPN row: connection name in green, then a small protocol label.
+    let (vpn_y, vpn_h) = (58.0 * k, 16.0 * k);
+    let label_w = g.text_width("Location", res.small_bold) + 10.0 * k;
+    g.text("VPN", res.small_bold, pad, vpn_y, label_w, vpn_h, argb(MUTED, a), 0);
+    let name_x = pad + label_w;
+    match &vpn {
+        Some(v) => {
+            let tag_w = v.protocol.map_or(0.0, |p| g.text_width(p, res.small) + 12.0 * k);
+            let room = w - pad - name_x - if tag_w > 0.0 { tag_w + 8.0 * k } else { 0.0 };
+            let name_w = (g.text_width(&v.name, res.small_bold) + 4.0 * k).min(room);
+            g.text(&v.name, res.small_bold, name_x, vpn_y, name_w, vpn_h, argb(VPN_ON, a), 0);
+            if let Some(p) = v.protocol {
+                let tag_x = w - pad - tag_w; // right-aligned, like the IP below it
+                g.fill_round(tag_x, vpn_y, tag_w, vpn_h, vpn_h / 2.0, argb(0xFFFFFF, 0.08 * a));
+                g.text(p, res.small, tag_x, vpn_y, tag_w, vpn_h, argb(MUTED, a), 1);
+            }
+        }
+        None if state == VpnState::Dropped => {
+            let hint = "click to clear";
+            let hint_w = g.text_width(hint, res.small) + 4.0 * k;
+            let text = format!("{} dropped", VPN_LAST.lock().unwrap());
+            g.text(&text, res.small_bold, name_x, vpn_y, w - pad - name_x - hint_w - 8.0 * k, vpn_h, argb(VPN_DROPPED_COLOR, a), 0);
+            g.text(hint, res.small, w - pad - hint_w, vpn_y, hint_w, vpn_h, argb(MUTED, a), 2);
+        }
+        None => g.text("Not connected", res.small, name_x, vpn_y, w - pad - name_x, vpn_h, argb(MUTED, a), 0),
+    }
+
+    // Location row: where the VPN exits to the internet, plus the public IP.
+    let loc_y = 76.0 * k;
+    g.text("Location", res.small_bold, pad, loc_y, label_w, vpn_h, argb(MUTED, a), 0);
+    let loc = VPN_LOC.lock().unwrap().clone();
+    match (&vpn, loc) {
+        (Some(_), Some(l)) => {
+            let place_w = (g.text_width(&l.place, res.small_bold) + 4.0 * k).min(w - pad - name_x);
+            g.text(&l.place, res.small_bold, name_x, loc_y, place_w, vpn_h, argb(TEXT, a), 0);
+            let ip_x = name_x + place_w + 8.0 * k;
+            g.text(&l.ip, res.small, ip_x, loc_y, (w - pad - ip_x).max(0.0), vpn_h, argb(MUTED, a), 2);
+        }
+        (Some(_), None) => g.text("Locating...", res.small, name_x, loc_y, w - pad - name_x, vpn_h, argb(MUTED, a), 0),
+        (None, _) => g.text("-", res.small, name_x, loc_y, w - pad - name_x, vpn_h, argb(MUTED, a), 0),
+    }
+
+    // Ping history graph.
+    let (gx, gy, gh) = (pad, 100.0 * k, 32.0 * k);
+    // Pings from the last `graph_min` minutes, grouped into buckets so long spans
+    // still draw quickly. Each bucket keeps its worst ping; any failure marks it failed.
+    let span = cfg.graph_min.max(1) as f32 * 60.0;
+    let now = Instant::now();
+    let history: Vec<i32>;
+    let mut buckets: Vec<Option<i32>> = vec![None; GRAPH_BUCKETS];
+    {
+        let h = HISTORY.lock().unwrap();
+        let recent: Vec<(f32, i32)> = h
+            .iter()
+            .map(|&(t, ms)| (now.duration_since(t).as_secs_f32(), ms))
+            .filter(|&(age, _)| age <= span)
+            .collect();
+        history = recent.iter().map(|&(_, ms)| ms).collect();
+        for &(age, ms) in &recent {
+            let b = (((1.0 - age / span) * (GRAPH_BUCKETS - 1) as f32).round() as usize).min(GRAPH_BUCKETS - 1);
+            buckets[b] = Some(match buckets[b] {
+                None => ms,
+                Some(old) if old < 0 || ms < 0 => -1,
+                Some(old) => old.max(ms),
+            });
+        }
+    }
+    g.line(gx, gy + gh, gx + inner, gy + gh, argb(0xFFFFFF, 0.10 * a), k);
+    let top = history.iter().copied().max().unwrap_or(0).max(cfg.warn_ms as i32) as f32 * 1.15;
+    let step = inner / (GRAPH_BUCKETS - 1) as f32;
+    let mut prev: Option<(f32, f32)> = None;
+    for (i, bucket) in buckets.iter().enumerate() {
+        let Some(ms) = *bucket else { continue }; // no ping in this slice: the line carries on
+        let x = gx + i as f32 * step;
+        if ms < 0 {
+            g.line(x, gy + gh * 0.35, x, gy + gh, argb(BAD, 0.8 * a), 2.0 * k);
+            prev = None;
+            continue;
+        }
+        let y = gy + gh - (ms as f32 / top).min(1.0) * gh;
+        let color = if ms > cfg.warn_ms as i32 { SLOW } else { GOOD };
+        if let Some((px, py)) = prev {
+            g.line(px, py, x, y, argb(color, a), 1.6 * k);
+        }
+        prev = Some((x, y));
+    }
+
+    // Footer: average and loss over the graph's span on the left, traffic on the right.
+    let ok: Vec<i32> = history.iter().copied().filter(|&m| m >= 0).collect();
+    let mut footer = String::new();
+    if !history.is_empty() {
+        let loss = (history.len() - ok.len()) * 100 / history.len();
+        let avg = if ok.is_empty() { "-".into() } else { format!("{} ms", ok.iter().sum::<i32>() / ok.len() as i32) };
+        footer = format!("avg {avg}  \u{00B7}  loss {loss}%");
+    }
+    let foot_y = 138.0 * k;
+    let left_w = g.text_width(&footer, res.small) + 4.0 * k;
+    g.text(&footer, res.small, pad, foot_y, left_w, 14.0 * k, argb(MUTED, a), 0);
+    let right = format!("up {}  \u{00B7}  down {}", speed(UP_BPS.load(Relaxed)), speed(DOWN_BPS.load(Relaxed)));
+    let right_x = pad + left_w + 12.0 * k;
+    g.text(&right, res.small, right_x, foot_y, w - pad - right_x, 14.0 * k, argb(MUTED, a), 2);
+}
+
+/// Draws the widget into a per-pixel-alpha bitmap and puts it on screen,
+/// anchored to the bottom-right corner above the clock.
+unsafe fn render(hwnd: HWND) {
+    let k = scale();
+    let t = f32::from_bits(ANIM.load(Relaxed));
+    let e = t * t * (3.0 - 2.0 * t); // ease in-out
+    let pill_w = if CONFIG.lock().unwrap().bar_traffic { PILL_W + PILL_TRAFFIC_W } else { PILL_W };
+    let m = f32::from_bits(MODE.load(Relaxed));
+    let m = m * m * (3.0 - 2.0 * m);
+    let open_h = lerp(ISLAND_H, ALERT_H, m);
+    let w = lerp(pill_w, ISLAND_W, e) * k;
+    let h = lerp(PILL_H, open_h, e) * k;
+    let (wi, hi) = (w.ceil() as i32, h.ceil() as i32);
+
+    let mut wa: RECT = zeroed();
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as *mut c_void, 0);
+    let m = (MARGIN * k) as i32;
+    let pos = POINT { x: wa.right - m - wi, y: wa.bottom - m - hi };
+
+    let screen = GetDC(null_mut());
+    let mem = CreateCompatibleDC(screen);
+    let mut bi: BITMAPINFO = zeroed();
+    bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = wi;
+    bi.bmiHeader.biHeight = -hi; // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    let mut bits = null_mut();
+    let dib = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    let old = SelectObject(mem, dib);
+
+    let mut bmp = null_mut();
+    GdipCreateBitmapFromScan0(wi, hi, wi * 4, 0xE200B /* 32bpp PARGB */, bits as *mut u8, &mut bmp);
+    let mut g = null_mut();
+    GdipGetImageGraphicsContext(bmp as *mut GpImage, &mut g);
+    GdipSetSmoothingMode(g, 4); // anti-alias
+    GdipSetTextRenderingHint(g, 4); // anti-alias
+    draw(&Gfx(g), w, h, e);
+    GdipDeleteGraphics(g);
+    GdipDisposeImage(bmp as *mut GpImage);
+
+    let size = SIZE { cx: wi, cy: hi };
+    let src = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
+    UpdateLayeredWindow(hwnd, screen, &pos, &size, mem, &src, 0, &blend, ULW_ALPHA);
+
+    SelectObject(mem, old);
+    DeleteObject(dib);
+    DeleteDC(mem);
+    ReleaseDC(null_mut(), screen);
+}
+
+unsafe fn anim_step(hwnd: HWND) {
+    let alert = alert_on();
+    let target = if HOVER.load(Relaxed) || alert { 1.0 } else { 0.0 };
+    let m_target = if alert { 1.0 } else { 0.0 };
+    let t = f32::from_bits(ANIM.load(Relaxed));
+    let m = f32::from_bits(MODE.load(Relaxed));
+    let step = 15.0 / ANIM_MS;
+    let next = if target > t { (t + step).min(1.0) } else { (t - step).max(0.0) };
+    // Island <-> alert card morphs while open; from the bar it just opens as the right one.
+    let m_next = if t == 0.0 {
+        m_target
+    } else if target == 1.0 {
+        if m_target > m { (m + step).min(1.0) } else { (m - step).max(0.0) }
+    } else {
+        m
+    };
+    ANIM.store(next.to_bits(), Relaxed);
+    MODE.store(m_next.to_bits(), Relaxed);
+    if next == target && (m_next == m_target || next == 0.0) {
+        KillTimer(hwnd, TIMER_ANIM);
+    }
+    render(hwnd);
+}
+
+unsafe fn show_alert(hwnd: HWND, al: Alert) {
+    if CONFIG.lock().unwrap().alert_windows {
+        let mut n = tray_data(hwnd);
+        n.uFlags = NIF_INFO;
+        n.dwInfoFlags = if al.color == GOOD { NIIF_INFO } else { NIIF_WARNING };
+        let t: Vec<u16> = al.title.encode_utf16().take(63).collect();
+        n.szInfoTitle[..t.len()].copy_from_slice(&t);
+        let b: Vec<u16> = al.text.encode_utf16().take(255).collect();
+        n.szInfo[..b.len()].copy_from_slice(&b);
+        Shell_NotifyIconW(NIM_MODIFY, &n);
+    }
+    *SHOWN_ALERT.lock().unwrap() = Some(al);
+    SetTimer(hwnd, TIMER_ALERT, ALERT_SHOW_MS, None);
+    SetTimer(hwnd, TIMER_ANIM, 15, None);
+}
+
+unsafe fn dismiss_alert(hwnd: HWND) {
+    *SHOWN_ALERT.lock().unwrap() = None;
+    KillTimer(hwnd, TIMER_ALERT);
+    SetTimer(hwnd, TIMER_ANIM, 15, None);
+}
+
+// Close the island once the cursor has been outside its box for a moment.
+// (Checks the whole box, so the see-through rounded corners don't count as "left".)
+unsafe fn hover_check(hwnd: HWND) {
+    let mut pt: POINT = zeroed();
+    let mut rc: RECT = zeroed();
+    GetCursorPos(&mut pt);
+    GetWindowRect(hwnd, &mut rc);
+    let inside = pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom;
+    if inside {
+        OUTSIDE_MS.store(0, Relaxed);
+    } else if OUTSIDE_MS.fetch_add(50, Relaxed) + 50 >= CLOSE_DELAY_MS {
+        HOVER.store(false, Relaxed);
+        KillTimer(hwnd, TIMER_HOVER);
+        SetTimer(hwnd, TIMER_ANIM, 15, None);
+    }
+}
+
+// Hide while a full-screen app, game or presentation is running.
+fn fullscreen_app_running() -> bool {
+    let mut state = 0;
+    unsafe { SHQueryUserNotificationState(&mut state) };
+    matches!(state, 2 | 3 | 4) // busy, D3D full screen, presentation mode
+}
+
+unsafe fn watch(hwnd: HWND) {
+    let show = WANT_VISIBLE.load(Relaxed) && !fullscreen_app_running();
+    let visible = IsWindowVisible(hwnd) != 0;
+    if show && !visible {
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    } else if !show && visible {
+        ShowWindow(hwnd, SW_HIDE);
+    }
+    if show {
+        // The taskbar sometimes pushes itself above us; stay on top.
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+// ---- Tray icon (lives in the taskbar's hidden icons) ----
+unsafe fn make_icon(color: u32) -> HICON {
+    let sz = GetSystemMetrics(SM_CXSMICON);
+    let pad = sz / 8;
+    let screen = GetDC(null_mut());
+    let dc = CreateCompatibleDC(screen);
+    let mask = CreateBitmap(sz, sz, 1, 1, null());
+    let colr = CreateCompatibleBitmap(screen, sz, sz);
+    let brush = CreateSolidBrush(colorref(color));
+
+    let old_bmp = SelectObject(dc, mask);
+    let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+    let old_brush = SelectObject(dc, GetStockObject(BLACK_BRUSH));
+    PatBlt(dc, 0, 0, sz, sz, WHITENESS); // white = transparent
+    Ellipse(dc, pad, pad, sz - pad + 1, sz - pad + 1);
+    SelectObject(dc, colr);
+    SelectObject(dc, brush);
+    PatBlt(dc, 0, 0, sz, sz, BLACKNESS);
+    Ellipse(dc, pad, pad, sz - pad + 1, sz - pad + 1);
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_bmp);
+
+    let info = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: colr };
+    let icon = CreateIconIndirect(&info);
+    DeleteObject(brush);
+    DeleteObject(mask);
+    DeleteObject(colr);
+    DeleteDC(dc);
+    ReleaseDC(null_mut(), screen);
+    icon
+}
+
+unsafe fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut n: NOTIFYICONDATAW = zeroed();
+    n.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    n.hWnd = hwnd;
+    n.uID = 1;
+    n.uCallbackMessage = WM_APP_TRAY;
+    let tip: Vec<u16> = tooltip().encode_utf16().take(127).collect();
+    n.szTip[..tip.len()].copy_from_slice(&tip);
+    n
+}
+
+unsafe fn add_tray(hwnd: HWND) {
+    let color = status().color;
+    let old = TRAY_ICON.swap(make_icon(color), Relaxed);
+    if !old.is_null() {
+        DestroyIcon(old);
+    }
+    TRAY_COLOR.store(color, Relaxed);
+    let mut n = tray_data(hwnd);
+    n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    n.hIcon = TRAY_ICON.load(Relaxed);
+    Shell_NotifyIconW(NIM_ADD, &n);
+}
+
+unsafe fn update_tray(hwnd: HWND) {
+    let mut n = tray_data(hwnd);
+    n.uFlags = NIF_TIP;
+    let color = status().color;
+    let mut old = null_mut();
+    if TRAY_COLOR.swap(color, Relaxed) != color {
+        old = TRAY_ICON.swap(make_icon(color), Relaxed);
+        n.uFlags |= NIF_ICON;
+        n.hIcon = TRAY_ICON.load(Relaxed);
+    }
+    Shell_NotifyIconW(NIM_MODIFY, &n);
+    if !old.is_null() {
+        DestroyIcon(old);
+    }
+}
+
+unsafe fn show_menu(hwnd: HWND) {
+    let menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, ID_SETTINGS, wide("Settings...").as_ptr());
+    let check = if WANT_VISIBLE.load(Relaxed) { MF_CHECKED } else { MF_UNCHECKED };
+    AppendMenuW(menu, MF_STRING | check, ID_TOGGLE, wide("Show widget").as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    AppendMenuW(menu, MF_STRING, ID_EXIT, wide("Exit").as_ptr());
+    let mut pt: POINT = zeroed();
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+}
+
+unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER if wp == TIMER_WATCH => watch(hwnd),
+        WM_TIMER if wp == TIMER_ANIM => anim_step(hwnd),
+        WM_APP_ALERT => {
+            // Show the newest; if several came at once, the last one wins.
+            if let Some(al) = std::mem::take(&mut *ALERTS.lock().unwrap()).pop() {
+                show_alert(hwnd, al);
+            }
+        }
+        WM_TIMER if wp == TIMER_ALERT => {
+            // Keep it up while the mouse is on it.
+            if HOVER.load(Relaxed) {
+                SetTimer(hwnd, TIMER_ALERT, 1000, None);
+            } else {
+                dismiss_alert(hwnd);
+            }
+        }
+        WM_APP_UPDATE => {
+            update_tray(hwnd);
+            render(hwnd);
+            settings::refresh();
+        }
+        WM_TIMER if wp == TIMER_HOVER => hover_check(hwnd),
+        WM_APP_TRAFFIC => {
+            if f32::from_bits(ANIM.load(Relaxed)) > 0.0 || CONFIG.lock().unwrap().bar_traffic {
+                render(hwnd); // only redraw when the speeds are on screen
+            }
+        }
+        WM_MOUSEMOVE => {
+            OUTSIDE_MS.store(0, Relaxed);
+            if !HOVER.swap(true, Relaxed) {
+                SetTimer(hwnd, TIMER_HOVER, 50, None);
+                SetTimer(hwnd, TIMER_ANIM, 15, None);
+            }
+        }
+        WM_APP_TRAY => match (lp as u32) & 0xFFFF {
+            WM_LBUTTONUP => settings::open(),
+            WM_RBUTTONUP => show_menu(hwnd),
+            _ => {}
+        },
+        WM_LBUTTONUP => {
+            // A click on an alert card just closes it.
+            if alert_on() {
+                dismiss_alert(hwnd);
+                return 0;
+            }
+            // One click says "I turned the VPN off on purpose": red goes gray.
+            if VPN_DROPPED.swap(false, Relaxed) {
+                update_tray(hwnd);
+                render(hwnd);
+                settings::refresh();
+            }
+        }
+        WM_LBUTTONDBLCLK => settings::open(),
+        WM_RBUTTONUP => show_menu(hwnd),
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+        WM_COMMAND => match wp & 0xFFFF {
+            ID_SETTINGS => settings::open(),
+            ID_TOGGLE => {
+                WANT_VISIBLE.store(!WANT_VISIBLE.load(Relaxed), Relaxed);
+                watch(hwnd);
+            }
+            ID_EXIT => {
+                DestroyWindow(hwnd);
+            }
+            _ => {}
+        },
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => render(hwnd),
+        WM_DESTROY => {
+            Shell_NotifyIconW(NIM_DELETE, &tray_data(hwnd));
+            PostQuitMessage(0);
+        }
+        m if m == TASKBAR_CREATED.load(Relaxed) => add_tray(hwnd), // Explorer restarted
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    0
+}
+
+// ---- Start-up ----
+unsafe fn register_class(name: &str, proc_: WNDPROC, style: u32, bg: HBRUSH) {
+    let mut wc: WNDCLASSW = zeroed();
+    wc.style = style;
+    wc.lpfnWndProc = proc_;
+    wc.hInstance = hinst();
+    wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+    wc.hbrBackground = bg;
+    let name = wide(name);
+    wc.lpszClassName = name.as_ptr();
+    RegisterClassW(&wc);
+}
+
+fn main() {
+    unsafe {
+        // Only one copy at a time.
+        let _mutex = CreateMutexW(null(), 1, wide("Local\\PingWidgetSingleInstance").as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return;
+        }
+        SetProcessDPIAware();
+        load_config();
+
+        let screen = GetDC(null_mut());
+        DPI.store(GetDeviceCaps(screen, LOGPIXELSY as _), Relaxed);
+        ReleaseDC(null_mut(), screen);
+        init_gdiplus();
+
+        TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Relaxed);
+
+        register_class("PingWidget", Some(widget_proc), CS_DBLCLKS, null_mut());
+        register_class("PingWidgetSettings", Some(settings::proc_), 0, null_mut());
+
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            wide("PingWidget").as_ptr(),
+            wide("Ping widget").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            null_mut(),
+            null_mut(),
+            hinst(),
+            null(),
+        );
+        MAIN_HWND.store(hwnd as isize, Relaxed);
+        render(hwnd);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        add_tray(hwnd);
+        SetTimer(hwnd, TIMER_WATCH, 1000, None);
+        std::thread::spawn(ping_loop);
+        std::thread::spawn(location_loop);
+        std::thread::spawn(traffic_loop);
+
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            let settings = SETTINGS_HWND.load(Relaxed);
+            if !settings.is_null() && IsDialogMessageW(settings, &msg) != 0 {
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}

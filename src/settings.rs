@@ -1,0 +1,657 @@
+// Settings window in the style of a modern Windows 11 app: a dark window with
+// a sidebar of tabs on the left and a page of setting cards on the right.
+// Changes apply straight away (no OK button).
+//
+// To add a tab: add a Page to PAGES. To add a setting: add a Row to ROWS
+// (with page = the tab's index) and, if it needs a new kind of control, a
+// new Ctl variant with its drawing in draw_control and input in proc_.
+
+use super::*;
+use std::cell::RefCell;
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
+
+// ---- Look (logical pixels, colours 0xRRGGBB) ----
+const WIN_W: f32 = 760.0;
+const WIN_H: f32 = 508.0;
+const SIDEBAR_W: f32 = 232.0;
+const BG: u32 = 0x202020;
+const CARD: u32 = 0x2B2B2B;
+const CARD_EDGE: u32 = 0x353535;
+const NAV_SELECTED: u32 = 0x2E2E2E;
+const NAV_HOVER: u32 = 0x282828;
+const FIELD: u32 = 0x1C1C1C;
+const FIELD_EDGE: u32 = 0x414141;
+const TRACK: u32 = 0x5A5A5A;
+const THUMB: u32 = 0x454545;
+const SWITCH_OFF: u32 = 0x9A9A9A;
+const KNOB_ON: u32 = 0x101010;
+const ACCENT: u32 = 0x3BDDE6;
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_CTLCOLOREDIT: u32 = 0x0133;
+const EN_SETFOCUS: usize = 0x0100;
+const EN_KILLFOCUS: usize = 0x0200;
+const EDIT_ID_BASE: usize = 100;
+
+// ---- Tabs and settings ----
+struct Page {
+    name: &'static str,
+    icon: u32, // glyph in Segoe Fluent Icons / MDL2 Assets
+    color: u32,
+    subtitle: &'static str,
+}
+
+const PAGES: &[Page] = &[
+    Page { name: "Ping", icon: 0xE701, color: GOOD, subtitle: "What to ping and when it counts as slow" },
+    Page { name: "Bar", icon: 0xE7C4, color: 0xB48CFF, subtitle: "The small bar above the clock" },
+    Page { name: "VPN", icon: 0xE72E, color: 0x6FA8FF, subtitle: "How the VPN is found" },
+    Page { name: "Alerts", icon: 0xEA8F, color: SLOW, subtitle: "Pop up from the bar when something goes wrong" },
+];
+
+#[derive(Clone, Copy)]
+enum Ctl {
+    Text(usize),   // index into State::edits
+    Slider(usize), // index into SLIDERS / State::value
+    Toggle(usize), // index into State::toggles
+    VpnInfo,       // read-only: what is connected right now
+    Button(&'static str), // a push button with this label (see press())
+}
+
+struct Row {
+    page: usize,
+    title: &'static str,
+    desc: &'static str,
+    ctl: Ctl,
+}
+
+const ROWS: &[Row] = &[
+    Row { page: 0, title: "Server", desc: "IP address or name to ping", ctl: Ctl::Text(0) },
+    Row { page: 0, title: "Check every", desc: "How often a ping is sent", ctl: Ctl::Slider(0) },
+    Row { page: 0, title: "Slow above", desc: "Slower pings turn the dot amber", ctl: Ctl::Slider(1) },
+    Row { page: 0, title: "Graph shows", desc: "How far back the graph goes", ctl: Ctl::Slider(2) },
+    Row { page: 1, title: "Upload and download", desc: "Show the speeds in the bar", ctl: Ctl::Toggle(0) },
+    Row { page: 3, title: "VPN dropped", desc: "Drops, and reconnects", ctl: Ctl::Toggle(1) },
+    Row { page: 3, title: "Internet down", desc: "Offline, and back online", ctl: Ctl::Toggle(2) },
+    Row { page: 3, title: "Slow connection", desc: "Slow for 30 seconds in a row", ctl: Ctl::Toggle(3) },
+    Row { page: 3, title: "Windows notification too", desc: "Hidden by Do not disturb", ctl: Ctl::Toggle(4) },
+    Row { page: 3, title: "Test alert", desc: "Send a sample notification now", ctl: Ctl::Button("Send test") },
+    Row { page: 2, title: "VPN adapter", desc: "Empty finds it automatically", ctl: Ctl::Text(1) },
+    Row { page: 2, title: "Found now", desc: "", ctl: Ctl::VpnInfo },
+];
+
+struct SliderDef {
+    min: u32,
+    max: u32,
+    step: u32,
+    unit: &'static str,
+}
+
+const SLIDERS: [SliderDef; 3] = [
+    SliderDef { min: 1, max: 30, step: 1, unit: "s" },
+    SliderDef { min: 20, max: 500, step: 10, unit: "ms" },
+    SliderDef { min: 1, max: GRAPH_MAX_MIN, step: 1, unit: "min" },
+];
+
+// ---- State (UI thread only) ----
+struct State {
+    page: usize,
+    hover: Option<usize>, // hovered tab
+    drag: Option<usize>,  // slider being dragged
+    value: [u32; 3],
+    toggles: [bool; 5],
+    edits: [HWND; 2],
+}
+
+thread_local! {
+    static ST: RefCell<State> = const {
+        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2], toggles: [false; 5], edits: [null_mut(); 2] })
+    };
+}
+
+struct Fonts {
+    head: *mut GpFont,
+    title: *mut GpFont,
+    body: *mut GpFont,
+    desc: *mut GpFont,
+    icon: *mut GpFont,
+    edit: HFONT,      // GDI font for the text boxes
+    field_bg: HBRUSH, // GDI brush behind the text boxes
+}
+unsafe impl Send for Fonts {}
+unsafe impl Sync for Fonts {}
+static FONTS: OnceLock<Fonts> = OnceLock::new();
+
+unsafe fn fonts() -> &'static Fonts {
+    FONTS.get_or_init(|| {
+        let family = |names: &[&str]| {
+            for name in names {
+                let mut f = null_mut();
+                if GdipCreateFontFamilyFromName(wide(name).as_ptr(), null_mut(), &mut f) == 0 {
+                    return f;
+                }
+            }
+            null_mut()
+        };
+        let regular = family(&["Segoe UI"]);
+        let semibold = family(&["Segoe UI Semibold", "Segoe UI"]);
+        let icons = family(&["Segoe Fluent Icons", "Segoe MDL2 Assets"]);
+        let font = |fam: *mut GpFontFamily, px: f32| {
+            let mut f = null_mut();
+            GdipCreateFont(fam, px * scale(), 0, 2, &mut f);
+            f
+        };
+        Fonts {
+            head: font(semibold, 15.0),
+            title: font(semibold, 28.0),
+            body: font(regular, 14.0),
+            desc: font(regular, 12.5),
+            icon: font(icons, 16.0),
+            edit: CreateFontW(-s(14), 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 5, 0, wide("Segoe UI").as_ptr()),
+            field_bg: CreateSolidBrush(colorref(FIELD)),
+        }
+    })
+}
+
+// ---- Layout (logical pixels; multiply by scale() to draw) ----
+fn nav_rect(i: usize) -> (f32, f32, f32, f32) {
+    (12.0, 96.0 + i as f32 * 42.0, SIDEBAR_W - 24.0, 38.0)
+}
+fn content_x() -> f32 {
+    SIDEBAR_W + 20.0
+}
+fn content_w() -> f32 {
+    WIN_W - content_x() - 28.0
+}
+fn card_rect(j: usize) -> (f32, f32, f32, f32) {
+    (content_x(), 112.0 + j as f32 * 76.0, content_w(), 68.0)
+}
+fn field_rect(j: usize) -> (f32, f32, f32, f32) {
+    let (x, y, w, _) = card_rect(j);
+    (x + w - 18.0 - 230.0, y + 18.0, 230.0, 32.0)
+}
+/// On/off switch: x, y, width, height.
+fn switch_rect(j: usize) -> (f32, f32, f32, f32) {
+    let (x, y, w, h) = card_rect(j);
+    (x + w - 22.0 - 40.0, y + h / 2.0 - 10.0, 40.0, 20.0)
+}
+/// Push button: x, y, width, height.
+fn button_rect(j: usize) -> (f32, f32, f32, f32) {
+    let (x, y, w, h) = card_rect(j);
+    (x + w - 22.0 - 120.0, y + h / 2.0 - 16.0, 120.0, 32.0)
+}
+/// Slider track: left x, centre y, width.
+fn track(j: usize) -> (f32, f32, f32) {
+    let (x, y, w, h) = card_rect(j);
+    (x + w - 22.0 - 180.0, y + h / 2.0, 180.0)
+}
+fn page_rows(page: usize) -> impl Iterator<Item = (usize, &'static Row)> {
+    ROWS.iter().filter(move |r| r.page == page).enumerate()
+}
+
+// ---- Drawing ----
+unsafe fn paint(hwnd: HWND) {
+    let mut ps: PAINTSTRUCT = zeroed();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    let mut rc: RECT = zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let mem = CreateCompatibleDC(hdc);
+    let bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+    let old = SelectObject(mem, bmp);
+
+    let mut g = null_mut();
+    GdipCreateFromHDC(mem, &mut g);
+    GdipSetSmoothingMode(g, 4);
+    GdipSetTextRenderingHint(g, 5); // ClearType
+    GdipGraphicsClear(g, argb(BG, 1.0));
+    draw(&Gfx(g));
+    GdipDeleteGraphics(g);
+
+    BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(hwnd, &ps);
+}
+
+unsafe fn circle(g: &Gfx, cx: f32, cy: f32, r: f32, color: u32) {
+    g.fill_round(cx - r, cy - r, r * 2.0, r * 2.0, r, color);
+}
+
+unsafe fn draw(g: &Gfx) {
+    let k = scale();
+    let f = fonts();
+    let (page, hover) = ST.with(|s| (s.borrow().page, s.borrow().hover));
+
+    // Sidebar header: a tiny pill as the logo.
+    g.fill_round(24.0 * k, 34.0 * k, 34.0 * k, 14.0 * k, 7.0 * k, argb(0x000000, 1.0));
+    g.stroke_round(24.0 * k, 34.0 * k, 34.0 * k, 14.0 * k, 7.0 * k, argb(0xFFFFFF, 0.18));
+    circle(g, 51.0 * k, 41.0 * k, 3.0 * k, argb(GOOD, 1.0));
+    g.text("Ping Widget", f.head, 70.0 * k, 22.0 * k, 150.0 * k, 22.0 * k, argb(TEXT, 1.0), 0);
+    g.text("Settings", f.desc, 70.0 * k, 43.0 * k, 150.0 * k, 18.0 * k, argb(MUTED, 1.0), 0);
+
+    // Tabs.
+    for (i, p) in PAGES.iter().enumerate() {
+        let (x, y, w, h) = nav_rect(i);
+        let (x, y, w, h) = (x * k, y * k, w * k, h * k);
+        if i == page {
+            g.fill_round(x, y, w, h, 6.0 * k, argb(NAV_SELECTED, 1.0));
+            g.fill_round(x, y + 11.0 * k, 3.0 * k, h - 22.0 * k, 1.5 * k, argb(ACCENT, 1.0));
+        } else if hover == Some(i) {
+            g.fill_round(x, y, w, h, 6.0 * k, argb(NAV_HOVER, 1.0));
+        }
+        let glyph = char::from_u32(p.icon).unwrap_or(' ').to_string();
+        g.text(&glyph, f.icon, x + 14.0 * k, y, 22.0 * k, h, argb(p.color, 1.0), 1);
+        g.text(p.name, f.body, x + 48.0 * k, y, w - 52.0 * k, h, argb(TEXT, 1.0), 0);
+    }
+
+    // Page title.
+    let p = &PAGES[page];
+    let (cx, cw) = (content_x() * k, content_w() * k);
+    g.text(p.name, f.title, cx, 24.0 * k, cw, 44.0 * k, argb(TEXT, 1.0), 0);
+    g.text(p.subtitle, f.body, cx, 68.0 * k, cw, 22.0 * k, argb(MUTED, 1.0), 0);
+
+    // Setting cards.
+    for (j, row) in page_rows(page) {
+        let (x, y, w, h) = card_rect(j);
+        let (x, y, w, h) = (x * k, y * k, w * k, h * k);
+        g.fill_round(x, y, w, h, 6.0 * k, argb(CARD, 1.0));
+        g.stroke_round(x, y, w, h, 6.0 * k, argb(CARD_EDGE, 1.0));
+        let text_w = match row.ctl {
+            Ctl::VpnInfo => w - 36.0 * k,
+            _ => w - 290.0 * k,
+        };
+        let desc = match row.ctl {
+            Ctl::VpnInfo => vpn_summary(),
+            _ => row.desc.to_string(),
+        };
+        g.text(row.title, f.body, x + 18.0 * k, y + 13.0 * k, text_w, 22.0 * k, argb(TEXT, 1.0), 0);
+        g.text(&desc, f.desc, x + 18.0 * k, y + 35.0 * k, text_w, 20.0 * k, argb(MUTED, 1.0), 0);
+        draw_control(g, j, row.ctl);
+    }
+}
+
+fn vpn_summary() -> String {
+    match VPN_NAME.lock().unwrap().clone() {
+        None if VPN_DROPPED.load(Relaxed) => format!("{} dropped. Click the bar to clear", VPN_LAST.lock().unwrap()),
+        None => "No VPN connected".into(),
+        Some(v) => {
+            let mut s = v.name;
+            if let Some(p) = v.protocol {
+                s += &format!("  \u{00B7}  {p}");
+            }
+            if let Some(loc) = VPN_LOC.lock().unwrap().as_ref() {
+                s += &format!("  \u{00B7}  {}", loc.place);
+            }
+            s
+        }
+    }
+}
+
+unsafe fn draw_control(g: &Gfx, j: usize, ctl: Ctl) {
+    let k = scale();
+    let f = fonts();
+    match ctl {
+        Ctl::Text(i) => {
+            let (x, y, w, h) = field_rect(j);
+            let (x, y, w, h) = (x * k, y * k, w * k, h * k);
+            let focused = ST.with(|s| s.borrow().edits[i]) == GetFocus();
+            g.fill_round(x, y, w, h, 5.0 * k, argb(FIELD, 1.0));
+            g.stroke_round(x, y, w, h, 5.0 * k, argb(FIELD_EDGE, 1.0));
+            if focused {
+                g.fill_round(x + 1.0 * k, y + h - 2.5 * k, w - 2.0 * k, 2.0 * k, 1.0 * k, argb(ACCENT, 1.0));
+            }
+        }
+        Ctl::Slider(i) => {
+            let def = &SLIDERS[i];
+            let v = ST.with(|s| s.borrow().value[i]);
+            let (tx, ty, tw) = track(j);
+            let (tx, ty, tw) = (tx * k, ty * k, tw * k);
+            let t = (v - def.min) as f32 / (def.max - def.min) as f32;
+            let pos = tx + t * tw;
+            let label = format!("{v} {}", def.unit);
+            g.text(&label, f.body, tx - 82.0 * k, ty - 11.0 * k, 66.0 * k, 22.0 * k, argb(TEXT, 1.0), 2);
+            g.fill_round(tx, ty - 2.0 * k, tw, 4.0 * k, 2.0 * k, argb(TRACK, 1.0));
+            g.fill_round(tx, ty - 2.0 * k, (pos - tx).max(4.0 * k), 4.0 * k, 2.0 * k, argb(ACCENT, 1.0));
+            circle(g, pos, ty, 10.0 * k, argb(THUMB, 1.0));
+            circle(g, pos, ty, 6.0 * k, argb(ACCENT, 1.0));
+        }
+        Ctl::Toggle(i) => {
+            let on = ST.with(|s| s.borrow().toggles[i]);
+            let (x, y, w, h) = switch_rect(j);
+            let (x, y, w, h) = (x * k, y * k, w * k, h * k);
+            let label = if on { "On" } else { "Off" };
+            g.text(label, f.body, x - 62.0 * k, y, 50.0 * k, h, argb(TEXT, 1.0), 2);
+            if on {
+                g.fill_round(x, y, w, h, h / 2.0, argb(ACCENT, 1.0));
+                circle(g, x + w - h / 2.0, y + h / 2.0, 6.0 * k, argb(KNOB_ON, 1.0));
+            } else {
+                g.stroke_round(x, y, w, h, h / 2.0, argb(SWITCH_OFF, 1.0));
+                circle(g, x + h / 2.0, y + h / 2.0, 5.0 * k, argb(SWITCH_OFF, 1.0));
+            }
+        }
+        Ctl::VpnInfo => {}
+        Ctl::Button(label) => {
+            let (x, y, w, h) = button_rect(j);
+            let (x, y, w, h) = (x * k, y * k, w * k, h * k);
+            g.fill_round(x, y, w, h, 5.0 * k, argb(ACCENT, 1.0));
+            g.text(label, f.body, x, y, w, h, argb(KNOB_ON, 1.0), 1);
+        }
+    }
+}
+
+/// Which button is under a point on the current page.
+fn button_at(page: usize, x: f32, y: f32) -> Option<usize> {
+    page_rows(page).find_map(|(j, r)| match r.ctl {
+        Ctl::Button(_) => {
+            let (bx, by, bw, bh) = button_rect(j);
+            (x >= bx && x < bx + bw && y >= by && y < by + bh).then_some(j)
+        }
+        _ => None,
+    })
+}
+
+/// What a button does. (Only one button so far: the test alert.)
+fn press() {
+    alert(
+        "Test alert".into(),
+        "Ping Widget alerts work. Real alerts look like this.".into(),
+        GOOD,
+    );
+}
+
+// ---- Text boxes ----
+unsafe fn place_edits(hwnd: HWND) {
+    let k = scale();
+    let (page, edits) = ST.with(|s| (s.borrow().page, s.borrow().edits));
+    for (i, &edit) in edits.iter().enumerate() {
+        let spot = page_rows(page).find(|(_, r)| matches!(r.ctl, Ctl::Text(e) if e == i)).map(|(j, _)| j);
+        match spot {
+            Some(j) => {
+                let (x, y, w, h) = field_rect(j);
+                let eh = 20.0;
+                SetWindowPos(
+                    edit,
+                    null_mut(),
+                    ((x + 10.0) * k) as i32,
+                    ((y + (h - eh) / 2.0) * k) as i32,
+                    ((w - 20.0) * k) as i32,
+                    (eh * k) as i32,
+                    SWP_NOZORDER | SWP_SHOWWINDOW,
+                );
+            }
+            None => {
+                ShowWindow(edit, SW_HIDE);
+            }
+        }
+    }
+    let _ = hwnd;
+}
+
+unsafe fn edit_text(edit: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
+    String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_string()
+}
+
+/// Reads every control and applies the result.
+unsafe fn apply(hwnd: HWND) {
+    let (edits, value, toggles) = ST.with(|s| (s.borrow().edits, s.borrow().value, s.borrow().toggles));
+    let mut cfg = CONFIG.lock().unwrap().clone();
+    let host = edit_text(edits[0]);
+    if host.is_empty() {
+        SetWindowTextW(edits[0], wide(&cfg.host).as_ptr()); // never leave it blank
+    } else {
+        cfg.host = host;
+    }
+    cfg.vpn_match = edit_text(edits[1]);
+    cfg.interval_s = value[0];
+    cfg.warn_ms = value[1];
+    cfg.graph_min = value[2];
+    cfg.bar_traffic = toggles[0];
+    cfg.alert_vpn = toggles[1];
+    cfg.alert_offline = toggles[2];
+    cfg.alert_slow = toggles[3];
+    cfg.alert_windows = toggles[4];
+    apply_config(cfg);
+    InvalidateRect(hwnd, null(), 0);
+}
+
+// ---- Sliders ----
+fn slider_value(i: usize, track_x: f32, track_w: f32, mouse_x: f32) -> u32 {
+    let def = &SLIDERS[i];
+    let t = ((mouse_x - track_x) / track_w).clamp(0.0, 1.0);
+    let raw = def.min as f32 + t * (def.max - def.min) as f32;
+    let snapped = ((raw - def.min as f32) / def.step as f32).round() as u32 * def.step + def.min;
+    snapped.clamp(def.min, def.max)
+}
+
+/// Which slider (index, row slot) is under a point on the current page.
+fn slider_at(page: usize, x: f32, y: f32) -> Option<(usize, usize)> {
+    page_rows(page).find_map(|(j, r)| match r.ctl {
+        Ctl::Slider(i) => {
+            let (tx, ty, tw) = track(j);
+            (x >= tx - 12.0 && x <= tx + tw + 12.0 && (y - ty).abs() <= 14.0).then_some((i, j))
+        }
+        _ => None,
+    })
+}
+
+/// Which switch's card is under a point on the current page (the whole card is clickable).
+fn toggle_at(page: usize, x: f32, y: f32) -> Option<usize> {
+    page_rows(page).find_map(|(j, r)| match r.ctl {
+        Ctl::Toggle(i) => {
+            let (cx, cy, cw, ch) = card_rect(j);
+            (x >= cx && x < cx + cw && y >= cy && y < cy + ch).then_some(i)
+        }
+        _ => None,
+    })
+}
+
+fn nav_at(x: f32, y: f32) -> Option<usize> {
+    (0..PAGES.len()).find(|&i| {
+        let (nx, ny, nw, nh) = nav_rect(i);
+        x >= nx && x < nx + nw && y >= ny && y < ny + nh
+    })
+}
+
+fn mouse_pos(lp: LPARAM) -> (f32, f32) {
+    let k = scale();
+    ((lp & 0xFFFF) as i16 as f32 / k, ((lp >> 16) & 0xFFFF) as i16 as f32 / k)
+}
+
+unsafe fn drag_to(hwnd: HWND, x: f32) {
+    let page = ST.with(|s| s.borrow().page);
+    let Some(i) = ST.with(|s| s.borrow().drag) else { return };
+    let Some(j) = page_rows(page).find(|(_, r)| matches!(r.ctl, Ctl::Slider(n) if n == i)).map(|(j, _)| j) else {
+        return;
+    };
+    let (tx, _, tw) = track(j);
+    let v = slider_value(i, tx, tw, x);
+    ST.with(|s| s.borrow_mut().value[i] = v);
+    InvalidateRect(hwnd, null(), 0);
+}
+
+// ---- Window ----
+pub unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => paint(hwnd),
+        WM_ERASEBKGND => return 1,
+        WM_CTLCOLOREDIT => {
+            let dc = wp as HDC;
+            SetTextColor(dc, colorref(TEXT));
+            SetBkColor(dc, colorref(FIELD));
+            return fonts().field_bg as LRESULT;
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = mouse_pos(lp);
+            let page = ST.with(|s| s.borrow().page);
+            if let Some(i) = nav_at(x, y) {
+                SetFocus(hwnd); // leaves any text box, which applies it
+                ST.with(|s| s.borrow_mut().page = i);
+                place_edits(hwnd);
+                InvalidateRect(hwnd, null(), 0);
+            } else if let Some((i, _)) = slider_at(page, x, y) {
+                SetFocus(hwnd);
+                ST.with(|s| s.borrow_mut().drag = Some(i));
+                SetCapture(hwnd);
+                drag_to(hwnd, x);
+            } else if button_at(page, x, y).is_some() {
+                SetFocus(hwnd);
+                press();
+            } else if let Some(i) = toggle_at(page, x, y) {
+                SetFocus(hwnd);
+                ST.with(|s| {
+                    let mut s = s.borrow_mut();
+                    s.toggles[i] = !s.toggles[i];
+                });
+                apply(hwnd);
+            } else {
+                SetFocus(hwnd);
+            }
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = mouse_pos(lp);
+            if ST.with(|s| s.borrow().drag.is_some()) {
+                drag_to(hwnd, x);
+            } else {
+                let hover = nav_at(x, y);
+                if ST.with(|s| std::mem::replace(&mut s.borrow_mut().hover, hover)) != hover {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut tme);
+            }
+        }
+        WM_LBUTTONUP => {
+            if ST.with(|s| s.borrow_mut().drag.take()).is_some() {
+                ReleaseCapture();
+                apply(hwnd);
+            }
+        }
+        WM_CAPTURECHANGED => {
+            if ST.with(|s| s.borrow_mut().drag.take()).is_some() {
+                apply(hwnd);
+            }
+        }
+        WM_MOUSELEAVE => {
+            ST.with(|s| s.borrow_mut().hover = None);
+            InvalidateRect(hwnd, null(), 0);
+        }
+        WM_COMMAND => {
+            let (id, code) = (wp & 0xFFFF, (wp >> 16) & 0xFFFF);
+            if id >= EDIT_ID_BASE {
+                if code == EN_KILLFOCUS {
+                    apply(hwnd);
+                }
+                if code == EN_SETFOCUS || code == EN_KILLFOCUS {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            } else if id == 1 {
+                SetFocus(hwnd); // Enter: leave the text box, which applies it
+            } else if id == 2 {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0); // Esc
+            }
+        }
+        WM_CLOSE => {
+            SetFocus(hwnd);
+            DestroyWindow(hwnd);
+        }
+        WM_DESTROY => SETTINGS_HWND.store(null_mut(), Relaxed),
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    0
+}
+
+pub unsafe fn open() {
+    let existing = SETTINGS_HWND.load(Relaxed);
+    if !existing.is_null() {
+        ShowWindow(existing, SW_RESTORE);
+        SetForegroundWindow(existing);
+        return;
+    }
+    let f = fonts();
+    let cfg = CONFIG.lock().unwrap().clone();
+    let snap = |i: usize, v: u32| slider_value(i, 0.0, 1.0, (v.saturating_sub(SLIDERS[i].min)) as f32 / (SLIDERS[i].max - SLIDERS[i].min) as f32);
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        s.page = 0;
+        s.hover = None;
+        s.drag = None;
+        s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min)];
+        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows];
+    });
+
+    let k = scale();
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    let mut r = RECT { left: 0, top: 0, right: (WIN_W * k) as i32, bottom: (WIN_H * k) as i32 };
+    AdjustWindowRectEx(&mut r, style, 0, 0);
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let mut wa: RECT = zeroed();
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as *mut c_void, 0);
+    let hwnd = CreateWindowExW(
+        0,
+        wide("PingWidgetSettings").as_ptr(),
+        wide("Ping Widget Settings").as_ptr(),
+        style,
+        (wa.left + wa.right - w) / 2,
+        (wa.top + wa.bottom - h) / 2,
+        w,
+        h,
+        null_mut(),
+        null_mut(),
+        hinst(),
+        null(),
+    );
+    SETTINGS_HWND.store(hwnd, Relaxed);
+
+    // Dark title bar that blends into the window (Windows 11; ignored elsewhere).
+    let dark: i32 = 1;
+    DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as *const c_void, 4);
+    let caption = colorref(BG);
+    DwmSetWindowAttribute(hwnd, 35, &caption as *const u32 as *const c_void, 4);
+    let icon = make_icon(GOOD);
+    SendMessageW(hwnd, WM_SETICON, 0, icon as LPARAM);
+    SendMessageW(hwnd, WM_SETICON, 1, icon as LPARAM);
+
+    let texts = [cfg.host.clone(), cfg.vpn_match.clone()];
+    let mut edits = [null_mut(); 2];
+    for (i, text) in texts.iter().enumerate() {
+        edits[i] = CreateWindowExW(
+            0,
+            wide("EDIT").as_ptr(),
+            wide(text).as_ptr(),
+            WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            0,
+            0,
+            10,
+            10,
+            hwnd,
+            (EDIT_ID_BASE + i) as HMENU,
+            hinst(),
+            null(),
+        );
+        SendMessageW(edits[i], WM_SETFONT, f.edit as WPARAM, 1);
+    }
+    ST.with(|s| s.borrow_mut().edits = edits);
+    place_edits(hwnd);
+
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+    SetFocus(hwnd);
+}
+
+/// Called when new ping / VPN data arrives, so the "Found now" card stays current.
+pub unsafe fn refresh() {
+    let hwnd = SETTINGS_HWND.load(Relaxed);
+    if !hwnd.is_null() {
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
