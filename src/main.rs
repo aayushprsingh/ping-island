@@ -1234,7 +1234,8 @@ unsafe fn draw_gauge(g: &Gfx, cx: f32, cy: f32, r: f32, bps: Option<f64>, color:
     let lw = r * 2.0 + 30.0 * k;
     let label_ink = if bps.is_some() { color } else { MUTED };
     g.text(label, res.small_bold, cx - lw / 2.0, cy + r * 0.5 + 6.0 * k, lw, 14.0 * k, argb(label_ink, a), 1);
-    g.text(sub, res.small, cx - lw / 2.0, cy + r * 0.5 + 20.0 * k, lw, 13.0 * k, argb(MUTED, a), 1);
+    let sw = r * 2.0 + 66.0 * k; // wider than the label: "loaded ping 3712 ms" must fit (half the island each)
+    g.text(sub, res.small, cx - sw / 2.0, cy + r * 0.5 + 20.0 * k, sw, 13.0 * k, argb(MUTED, a), 1);
 }
 
 /// The island's speed test screen: before (Start), during (Stop) and after (Cancel).
