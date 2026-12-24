@@ -44,7 +44,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 // ---- Look and feel (logical pixels at 100% scaling, colours 0xRRGGBB) ----
-const PILL_W: f32 = 112.0;
+const PILL_W: f32 = 120.0; // room for the ping, and the padlock + "VPN" at the right
 const PILL_TRAFFIC_W: f32 = 132.0; // extra bar width when it shows upload/download
 const PILL_PING_W: f32 = 58.0; // room for "1703 ms" in the bar
 const PILL_SPEED_W: f32 = 60.0; // room for each of "↑ 999 KB" / "↓ 1.2 MB"
@@ -1484,8 +1484,11 @@ unsafe fn draw_pill(g: &Gfx, w: f32, h: f32, st: &Status, a: f32) {
         g.text(&up, res.pill_small, up_x, 0.0, PILL_SPEED_W * k, h, argb(MUTED, a), 0);
         g.text(&down, res.pill_small, down_x, 0.0, PILL_SPEED_W * k, h, argb(MUTED, a), 0);
     }
+    // "VPN" at the right end, with a padlock before it: closed when on, open when off / dropped.
     let vpn_color = vpn_color();
+    let vpn_w = g.text_width("VPN", res.pill_small);
     g.text("VPN", res.pill_small, 0.0, 0.0, w - pad, h, argb(vpn_color, a), 2);
+    draw_lock(g, w - pad - vpn_w - 3.0 * k - 7.0 * k, h / 2.0, vpn_state() != VpnState::On, argb(vpn_color, a));
 }
 
 unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
