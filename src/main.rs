@@ -1409,6 +1409,26 @@ unsafe fn draw_apps(g: &Gfx, x: f32, y: f32, w: f32, a: f32) {
     }
 }
 
+/// A small padlock, 7 x 10 logical px, its left edge at x and centred on cy.
+/// Open: the shackle is lifted and its right side comes free of the body.
+unsafe fn draw_lock(g: &Gfx, x: f32, cy: f32, open: bool, color: u32) {
+    let k = scale();
+    let (w, body_h) = (7.0 * k, 5.0 * k);
+    let body_y = cy - 0.5 * k; // body: lower part
+    g.fill_round(x, body_y, w, body_h, 1.2 * k, color);
+    // Shackle: an arch over the body.
+    let (cx, r, lw) = (x + w / 2.0, 2.2 * k, 1.3 * k);
+    let lift = if open { 1.8 * k } else { 0.0 };
+    let top = body_y - 2.0 * k - lift; // where the arch's legs start
+    g.arc(cx, top, r, 180.0, 180.0, color, lw);
+    g.line(cx - r, top, cx - r, body_y + 0.5 * k, color, lw); // left leg into the body
+    if !open {
+        g.line(cx + r, top, cx + r, body_y + 0.5 * k, color, lw);
+    } else {
+        g.line(cx + r, top, cx + r, top + 1.0 * k, color, lw); // right leg stops short: unlocked
+    }
+}
+
 /// The small gauge icon in the island's footer that starts a speed test.
 unsafe fn draw_gauge_icon(g: &Gfx, cx: f32, cy: f32, color: u32) {
     let k = scale();
@@ -1483,7 +1503,8 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
         VpnState::Off => "VPN off",
         VpnState::Dropped => "VPN dropped",
     };
-    let chip_w = g.text_width(chip_text, res.small_bold) + 12.0 * k;
+    let lock_w = 7.0 * k; // padlock drawn before the text
+    let chip_w = g.text_width(chip_text, res.small_bold) + 12.0 * k + lock_w + 4.0 * k;
     let (chip_y, chip_h) = (11.0 * k, 17.0 * k);
     let (chip_bg, chip_fg, chip_a) = match state {
         VpnState::On => (VPN_ON, VPN_ON, 0.22),
@@ -1491,7 +1512,9 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
         VpnState::Dropped => (VPN_DROPPED_COLOR, VPN_DROPPED_COLOR, 0.22),
     };
     g.fill_round(w - pad - chip_w, chip_y, chip_w, chip_h, chip_h / 2.0, argb(chip_bg, chip_a * a));
-    g.text(chip_text, res.small_bold, w - pad - chip_w, chip_y, chip_w, chip_h, argb(chip_fg, a), 1);
+    let chip_x = w - pad - chip_w;
+    draw_lock(g, chip_x + 6.0 * k, chip_y + chip_h / 2.0, state != VpnState::On, argb(chip_fg, a));
+    g.text(chip_text, res.small_bold, chip_x + 6.0 * k + lock_w + 2.0 * k, chip_y, chip_w - lock_w - 10.0 * k, chip_h, argb(chip_fg, a), 1);
     let header = match LAN.lock().unwrap().clone() {
         Some(l) if !l.name.is_empty() => format!("{}  \u{00B7}  {}", l.kind, l.name),
         Some(l) => l.kind.to_string(),
@@ -1726,11 +1749,8 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     let right_x = pad + left_w + 6.0 * k;
     let icon_w = 16.0 * k;
     let right_end = w - pad - icon_w - 6.0 * k;
-    // "up 3 KB · down 2 KB", or the shorter arrow form when the numbers get long.
-    let mut right = format!("up {up} \u{00B7} down {down}");
-    if g.text_width(&right, res.small) > right_end - right_x {
-        right = format!("\u{2191} {up} \u{00B7} \u{2193} {down}");
-    }
+    // "↑ 3 KB · ↓ 2 KB"
+    let right = format!("\u{2191} {up} \u{00B7} \u{2193} {down}");
     g.text(&right, res.small, right_x, foot_y, (right_end - right_x).max(0.0), 14.0 * k, argb(MUTED, a), 2);
 
     // Speed test: a small gauge icon at the right end (a bit bigger area to click).
