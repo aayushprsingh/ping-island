@@ -154,10 +154,11 @@ struct Config {
     position: u32,       // where the bar sits: see POSITIONS
     accent: u32,         // index into ACCENTS
     see_through: u32,    // % the glass lets the desktop show through
+    theme: u32,          // index into THEMES
 }
 
 static CONFIG: Mutex<Config> =
-    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, graph_view: 0, position: 0, accent: 0, see_through: 8 });
+    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, graph_view: 0, position: 0, accent: 0, see_through: 8, theme: 0 });
 static TRAFFIC: Mutex<VecDeque<(Instant, u64, u64)>> = Mutex::new(VecDeque::new()); // (when, up B/s, down B/s), every second
 static DNS_DOWN: AtomicBool = AtomicBool::new(false); // lookups failing while the ping works
 static PING_THREAD: OnceLock<std::thread::Thread> = OnceLock::new(); // woken early when settings change
@@ -250,10 +251,88 @@ fn hinst() -> HINSTANCE {
     unsafe { GetModuleHandleW(null()) }
 }
 fn colorref(c: u32) -> u32 {
+    let c = themed(c);
     (c >> 16 & 0xFF) | (c & 0xFF00) | (c & 0xFF) << 16
 }
 fn argb(c: u32, alpha: f32) -> u32 {
-    ((alpha.clamp(0.0, 1.0) * 255.0) as u32) << 24 | (c & 0xFFFFFF)
+    ((alpha.clamp(0.0, 1.0) * 255.0) as u32) << 24 | (themed(c) & 0xFFFFFF)
+}
+
+// ---- Light / dark ----
+// Everything is designed dark; in light mode every colour drawn goes through this
+// table on its way to the screen (argb / colorref), so the drawing code stays as is.
+static LIGHT: AtomicBool = AtomicBool::new(false);
+const THEMES: [&str; 3] = ["Follow Windows", "Dark", "Light"];
+
+fn themed(c: u32) -> u32 {
+    if !LIGHT.load(Relaxed) {
+        return c;
+    }
+    match c & 0xFFFFFF {
+        // Bar, island and alert cards
+        0x1C1C22 => 0xF5F5F8, // glass
+        0xFFFFFF => 0x000000, // faint edges, tracks and chips
+        0xF2F2F5 => 0x1B1B20, // text
+        0x9A9AA6 => 0x5F5F6B, // muted text
+        0xB4B4C0 => 0x4A4A55, // alert text
+        0x8A8A94 => 0x70707A, // waiting
+        0x6A6A74 => 0x8A8A94, // no VPN
+        0x3CCB6A => 0x1E9446, // good
+        0xF0AA28 => 0xB97400, // slow
+        0xEB4646 => 0xD12F2F, // bad
+        0x6FA8FF => 0x2D6BD2, // download, blue
+        0xB48CFF => 0x7646D6, // upload, purple
+        // Accents not already above
+        0x3BDDE6 => 0x0E97A6,
+        0x5B9DFF => 0x2D6BD2,
+        0xFF7AC6 => 0xC93A8C,
+        0xFF9F43 => 0xC9650E,
+        0x4ADE80 => 0x1E9446,
+        0xE8E8E8 => 0x2A2A2A,
+        // Settings window
+        0x202020 => 0xF3F3F3, // background
+        0x2B2B2B => 0xFBFBFB, // cards
+        0x353535 => 0xE3E3E3, // card edges
+        0x2E2E2E => 0xE6E6E6, // selected tab
+        0x282828 => 0xECECEC, // hovered tab
+        0x1C1C1C => 0xFFFFFF, // text boxes
+        0x414141 => 0xC9C9C9, // text box edges
+        0x5A5A5A => 0xC2C2C2, // slider track
+        0x454545 => 0xFFFFFF, // slider thumb
+        0x9A9A9A => 0x6E6E6E, // switch off
+        0x101010 => 0xFFFFFF, // knob on a switch that's on
+        x => x,
+    }
+}
+
+/// Should the widget be light? Follows Windows' app mode unless set in Appearance.
+fn want_light() -> bool {
+    match CONFIG.lock().unwrap().theme {
+        1 => false,
+        2 => true,
+        _ => unsafe {
+            use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+            let mut v: u32 = 0;
+            let mut size = 4u32;
+            let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+            let ok = RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), wide("AppsUseLightTheme").as_ptr(), RRF_RT_REG_DWORD, null_mut(), &mut v as *mut u32 as *mut c_void, &mut size);
+            ok == 0 && v != 0
+        },
+    }
+}
+
+/// Picks light or dark again; redraws everything if it changed.
+fn refresh_theme() {
+    let light = want_light();
+    if LIGHT.swap(light, Relaxed) != light {
+        unsafe {
+            settings::retheme();
+            let hwnd = MAIN_HWND.load(Relaxed) as HWND;
+            if !hwnd.is_null() {
+                render(hwnd);
+            }
+        }
+    }
 }
 #[derive(PartialEq)]
 enum VpnState {
@@ -309,6 +388,7 @@ fn load_config() {
                 "position" => cfg.position = v.parse().unwrap_or(0).min(POSITIONS.len() as u32 - 1),
                 "accent" => cfg.accent = v.parse().unwrap_or(0).min(ACCENTS.len() as u32 - 1),
                 "see_through" => cfg.see_through = v.parse().unwrap_or(8).min(SEE_THROUGH_MAX),
+                "theme" => cfg.theme = v.parse().unwrap_or(0).min(THEMES.len() as u32 - 1),
                 _ => {}
             }
         }
@@ -324,6 +404,7 @@ fn apply_config(cfg: Config) {
     save_config(&cfg);
     let host_changed = cfg.host != old.host;
     *CONFIG.lock().unwrap() = cfg;
+    refresh_theme();
     if host_changed {
         HISTORY.lock().unwrap().clear();
         PING_MS.store(-2, Relaxed);
@@ -337,10 +418,10 @@ fn apply_config(cfg: Config) {
 
 fn save_config(cfg: &Config) {
     let text = format!(
-        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\ngraph_view={}\nposition={}\naccent={}\nsee_through={}\n",
+        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\ngraph_view={}\nposition={}\naccent={}\nsee_through={}\ntheme={}\n",
         cfg.host, cfg.interval_s, cfg.warn_ms, cfg.vpn_match, cfg.graph_min, cfg.bar_traffic as u8,
         cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_windows as u8, cfg.router,
-        cfg.dns_name, cfg.alert_dns as u8, cfg.graph_view, cfg.position, cfg.accent, cfg.see_through
+        cfg.dns_name, cfg.alert_dns as u8, cfg.graph_view, cfg.position, cfg.accent, cfg.see_through, cfg.theme
     );
     let _ = std::fs::write(config_path(), text);
 }
@@ -1783,7 +1864,7 @@ unsafe fn make_icon(color: u32) -> HICON {
     let dc = CreateCompatibleDC(screen);
     let mask = CreateBitmap(sz, sz, 1, 1, null());
     let colr = CreateCompatibleBitmap(screen, sz, sz);
-    let brush = CreateSolidBrush(colorref(color));
+    let brush = CreateSolidBrush((color >> 16 & 0xFF) | (color & 0xFF00) | (color & 0xFF) << 16); // not themed: it's on the taskbar
 
     let old_bmp = SelectObject(dc, mask);
     let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
@@ -1991,7 +2072,13 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             _ => {}
         },
-        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => render(hwnd),
+        WM_DISPLAYCHANGE => render(hwnd),
+        WM_SETTINGCHANGE => {
+            // Windows' light / dark switch arrives as "ImmersiveColorSet".
+            LIGHT.store(want_light(), Relaxed);
+            settings::retheme();
+            render(hwnd);
+        }
         WM_ENDSESSION => {
             // Windows is shutting down / signing out
             usage::save();
@@ -2031,6 +2118,7 @@ fn main() {
         }
         SetProcessDPIAware();
         load_config();
+        LIGHT.store(want_light(), Relaxed);
 
         let screen = GetDC(null_mut());
         DPI.store(GetDeviceCaps(screen, LOGPIXELSY as _), Relaxed);

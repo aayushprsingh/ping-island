@@ -106,6 +106,7 @@ const ROWS: &[Row] = &[
     Row { page: 6, title: "", desc: "", ctl: Ctl::Info(13) },
     Row { page: 6, title: "", desc: "", ctl: Ctl::Info(14) },
     Row { page: 6, title: "Full log", desc: "Every outage, with exact times", ctl: Ctl::Button("Open log") },
+    Row { page: 7, title: "Light or dark", desc: "Follows Windows by default", ctl: Ctl::Choice(2) },
     Row { page: 7, title: "Accent colour", desc: "Island edge, buttons, switches", ctl: Ctl::Choice(1) },
     Row { page: 7, title: "See-through", desc: "Desktop showing through", ctl: Ctl::Slider(3) },
 ];
@@ -128,10 +129,11 @@ const SLIDERS: [SliderDef; 4] = [
 fn choice_options(i: usize) -> Vec<&'static str> {
     match i {
         0 => POSITIONS.iter().map(|p| p.0).collect(),
-        _ => ACCENTS.iter().map(|a| a.0).collect(),
+        1 => ACCENTS.iter().map(|a| a.0).collect(),
+        _ => THEMES.to_vec(),
     }
 }
-const CHOICES: usize = 2;
+const CHOICES: usize = 3;
 
 // ---- State (UI thread only) ----
 struct State {
@@ -157,7 +159,6 @@ struct Fonts {
     desc: *mut GpFont,
     icon: *mut GpFont,
     edit: HFONT,      // GDI font for the text boxes
-    field_bg: HBRUSH, // GDI brush behind the text boxes
 }
 unsafe impl Send for Fonts {}
 unsafe impl Sync for Fonts {}
@@ -189,9 +190,35 @@ unsafe fn fonts() -> &'static Fonts {
             desc: font(regular, 12.5),
             icon: font(icons, 16.0),
             edit: CreateFontW(-s(14), 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 5, 0, wide("Segoe UI").as_ptr()),
-            field_bg: CreateSolidBrush(colorref(FIELD)),
         }
     })
+}
+
+/// GDI brush behind the text boxes, one per theme.
+unsafe fn field_brush() -> HBRUSH {
+    static BRUSHES: [AtomicIsize; 2] = [AtomicIsize::new(0), AtomicIsize::new(0)];
+    let slot = &BRUSHES[LIGHT.load(Relaxed) as usize];
+    if slot.load(Relaxed) == 0 {
+        slot.store(CreateSolidBrush(colorref(FIELD)) as isize, Relaxed);
+    }
+    slot.load(Relaxed) as HBRUSH
+}
+
+/// Title bar that blends into the window (Windows 11; ignored elsewhere).
+unsafe fn title_bar(hwnd: HWND) {
+    let dark: i32 = (!LIGHT.load(Relaxed)) as i32;
+    DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as *const c_void, 4);
+    let caption = colorref(BG);
+    DwmSetWindowAttribute(hwnd, 35, &caption as *const u32 as *const c_void, 4);
+}
+
+/// Light / dark changed: recolour the open settings window, text boxes too.
+pub unsafe fn retheme() {
+    let hwnd = SETTINGS_HWND.load(Relaxed);
+    if !hwnd.is_null() {
+        title_bar(hwnd);
+        RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    }
 }
 
 // ---- Layout (logical pixels; multiply by scale() to draw) ----
@@ -551,6 +578,7 @@ unsafe fn apply(hwnd: HWND) {
     cfg.alert_dns = toggles[5];
     cfg.position = choice[0];
     cfg.accent = choice[1];
+    cfg.theme = choice[2];
     apply_config(cfg);
     InvalidateRect(hwnd, null(), 0);
 }
@@ -630,7 +658,7 @@ pub unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let dc = wp as HDC;
             SetTextColor(dc, colorref(TEXT));
             SetBkColor(dc, colorref(FIELD));
-            return fonts().field_bg as LRESULT;
+            return field_brush() as LRESULT;
         }
         WM_LBUTTONDOWN => {
             let (x, y) = mouse_pos(lp);
@@ -749,7 +777,7 @@ pub unsafe fn open() {
         s.drag = None;
         s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min), snap(3, cfg.see_through)];
         s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns];
-        s.choice = [cfg.position, cfg.accent];
+        s.choice = [cfg.position, cfg.accent, cfg.theme];
     });
 
     let k = scale();
@@ -775,11 +803,7 @@ pub unsafe fn open() {
     );
     SETTINGS_HWND.store(hwnd, Relaxed);
 
-    // Dark title bar that blends into the window (Windows 11; ignored elsewhere).
-    let dark: i32 = 1;
-    DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as *const c_void, 4);
-    let caption = colorref(BG);
-    DwmSetWindowAttribute(hwnd, 35, &caption as *const u32 as *const c_void, 4);
+    title_bar(hwnd);
     let icon = make_icon(GOOD);
     SendMessageW(hwnd, WM_SETICON, 0, icon as LPARAM);
     SendMessageW(hwnd, WM_SETICON, 1, icon as LPARAM);
