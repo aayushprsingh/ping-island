@@ -73,6 +73,7 @@ const VPN_ON: u32 = GOOD; // connected
 const VPN_OFF: u32 = 0x6A6A74; // no VPN
 const VPN_INFO_BLUE: u32 = 0x6FA8FF; // download in the graph
 const UPLOAD_PURPLE: u32 = 0xB48CFF; // upload in the graph
+const PIN_EDGE: u32 = 0x3BDDE6; // island edge while pinned open (same accent as settings)
 const VPN_DROPPED_COLOR: u32 = BAD; // dropped without being turned off (until reconnect or a click)
 
 // Adapter names that usually mean "this is a VPN" (lower case).
@@ -175,6 +176,8 @@ const PROTOCOLS: &[(&str, &str)] = &[
 static KICK: AtomicBool = AtomicBool::new(false); // wake the ping thread early
 static WANT_VISIBLE: AtomicBool = AtomicBool::new(true);
 static HOVER: AtomicBool = AtomicBool::new(false);
+static PINNED: AtomicBool = AtomicBool::new(false); // double-click keeps the island open
+static SKIP_UP: AtomicBool = AtomicBool::new(false); // ignore the mouse release that ends a double-click
 static OUTSIDE_MS: AtomicU32 = AtomicU32::new(0);
 static ANIM: AtomicU32 = AtomicU32::new(0); // f32 bits, 0 = pill, 1 = island
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -973,7 +976,12 @@ unsafe fn draw(g: &Gfx, w: f32, h: f32, e: f32) {
     let k = scale();
     let radius = lerp(PILL_H / 2.0, ISLAND_RADIUS, e) * k;
     g.fill_round(0.5, 0.5, w - 1.0, h - 1.0, radius, argb(GLASS, GLASS_ALPHA));
-    g.stroke_round(0.5, 0.5, w - 1.0, h - 1.0, radius, argb(EDGE, EDGE_ALPHA));
+    if PINNED.load(Relaxed) && e > 0.0 {
+        // Pinned open: the edge glows in the accent colour.
+        g.stroke_round(0.75, 0.75, w - 1.5, h - 1.5, radius, argb(PIN_EDGE, 0.55 * e));
+    } else {
+        g.stroke_round(0.5, 0.5, w - 1.0, h - 1.0, radius, argb(EDGE, EDGE_ALPHA));
+    }
 
     let st = status();
     let m = f32::from_bits(MODE.load(Relaxed));
@@ -1280,8 +1288,13 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     let foot_y = 138.0 * k;
     let left_w = g.text_width(&footer, res.small) + 4.0 * k;
     g.text(&footer, res.small, pad, foot_y, left_w, 14.0 * k, argb(MUTED, a), 0);
-    let right = format!("up {} \u{00B7} down {}", speed(UP_BPS.load(Relaxed)), speed(DOWN_BPS.load(Relaxed)));
+    let (up, down) = (speed(UP_BPS.load(Relaxed)), speed(DOWN_BPS.load(Relaxed)));
     let right_x = pad + left_w + 6.0 * k;
+    // "up 3 KB · down 2 KB", or the shorter arrow form when the numbers get long.
+    let mut right = format!("up {up} \u{00B7} down {down}");
+    if g.text_width(&right, res.small) > w - pad - right_x {
+        right = format!("\u{2191} {up} \u{00B7} \u{2193} {down}");
+    }
     g.text(&right, res.small, right_x, foot_y, w - pad - right_x, 14.0 * k, argb(MUTED, a), 2);
 }
 
@@ -1365,7 +1378,7 @@ unsafe fn render_if_changed(hwnd: HWND) {
 
 unsafe fn anim_step(hwnd: HWND) {
     let alert = alert_on();
-    let target = if HOVER.load(Relaxed) || alert { 1.0 } else { 0.0 };
+    let target = if HOVER.load(Relaxed) || alert || PINNED.load(Relaxed) { 1.0 } else { 0.0 };
     let m_target = if alert { 1.0 } else { 0.0 };
     let t = f32::from_bits(ANIM.load(Relaxed));
     let m = f32::from_bits(MODE.load(Relaxed));
@@ -1587,6 +1600,10 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             _ => {}
         },
         WM_LBUTTONUP => {
+            // The release that ends a double-click: the double-click already did its job.
+            if SKIP_UP.swap(false, Relaxed) {
+                return 0;
+            }
             // A click on an alert card just closes it.
             if alert_on() {
                 dismiss_alert(hwnd);
@@ -1609,7 +1626,21 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 settings::refresh();
             }
         }
-        WM_LBUTTONDBLCLK => settings::open(),
+        WM_LBUTTONDBLCLK => {
+            // Double-click pins / unpins the island. The first click of it already
+            // switched the graph if it landed there, so switch that back.
+            let k = scale();
+            let cy = ((lp >> 16) & 0xFFFF) as i16 as f32;
+            if f32::from_bits(ANIM.load(Relaxed)) >= 0.99 && !alert_on() && cy >= 94.0 * k && cy <= 134.0 * k {
+                let mut cfg = CONFIG.lock().unwrap().clone();
+                cfg.graph_view = (cfg.graph_view + 2) % 3;
+                apply_config(cfg);
+            }
+            SKIP_UP.store(true, Relaxed);
+            PINNED.fetch_xor(true, Relaxed);
+            SetTimer(hwnd, TIMER_ANIM, 15, None);
+            render(hwnd);
+        }
         WM_RBUTTONUP => show_menu(hwnd),
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
         WM_COMMAND => match wp & 0xFFFF {
