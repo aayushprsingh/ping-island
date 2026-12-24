@@ -756,7 +756,8 @@ fn ping_loop() {
                     let text = format!("Ping averaged {avg} ms for {SLOW_FOR_S} seconds (limit {} ms).", cfg.warn_ms);
                     alert("Connection is slow".into(), text, SLOW);
                 }
-            } else if avg <= cfg.warn_ms as i32 && slow_alerted {
+            } else if avg * 10 <= cfg.warn_ms as i32 * 9 && slow_alerted {
+                // Clearly below the limit (10% under), so a ping hovering right at it doesn't flap.
                 slow_alerted = false;
                 outage::end(outage::Kind::Slow, None);
             }

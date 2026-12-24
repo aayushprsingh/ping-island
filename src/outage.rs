@@ -8,6 +8,7 @@ use super::*;
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
 const KEEP: usize = 500; // events kept in the file
+const MERGE_S: u64 = 60; // the same trouble again within this long counts as one outage
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -58,6 +59,15 @@ pub fn begin(kind: Kind, detail: String, ago: u64) {
     let mut list = EVENTS.lock().unwrap();
     if list.iter().any(|e| e.kind == kind && e.end.is_none()) {
         return;
+    }
+    // The same trouble again within a minute: it's the same outage, carry it on.
+    let t = now().saturating_sub(ago);
+    if let Some(last) = list.iter_mut().rev().find(|e| e.kind == kind) {
+        if last.end.is_some_and(|end| t.saturating_sub(end) <= MERGE_S) {
+            last.end = None;
+            save(&list);
+            return;
+        }
     }
     list.push(Event { kind, start: now().saturating_sub(ago), end: None, detail });
     let extra = list.len().saturating_sub(KEEP);
