@@ -1560,7 +1560,8 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     let (row_y, row_h) = (30.0 * k, 26.0 * k);
     g.dot(pad + 4.0 * k, row_y + row_h / 2.0, 4.0 * k, st.color, a);
     g.text(&st.short, res.big, pad + 13.0 * k, row_y, inner, row_h, argb(TEXT, a), 0);
-    g.text(st.word, res.small_bold, pad, row_y, inner, row_h, argb(st.color, a), 2);
+    // Same 3 px drop as the jitter and server texts, so all three sit on one line next to the big number.
+    g.text(st.word, res.small_bold, pad, row_y + 3.0 * k, inner, row_h, argb(st.color, a), 2);
     // Which server the ping goes to, small and grey right after the number.
     let host_x = pad + 13.0 * k + g.text_width(&st.short, res.big) + 2.0 * k;
     let mut word_w = g.text_width(st.word, res.small_bold) + 4.0 * k;
