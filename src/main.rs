@@ -1392,17 +1392,29 @@ unsafe fn draw_apps(g: &Gfx, x: f32, y: f32, w: f32, a: f32) {
             return;
         }
         Some(l) if l.is_empty() => {
-            g.text("No app is online right now", res.small, x, y, w, row_h, argb(MUTED, 0.75 * a), 0);
+            let text = if apps::exact() { "No app has used the internet yet" } else { "No app is online right now" };
+            g.text(text, res.small, x, y, w, row_h, argb(MUTED, 0.75 * a), 0);
             return;
         }
         Some(l) => l,
     };
-    let most = list.iter().map(|a| a.conns).max().unwrap_or(1).max(1) as f32;
+    // Bars: each app's share of the traffic right now (exact mode; its total when
+    // nothing is moving), or of the open connections.
+    let exact = apps::exact();
+    let busy = list.iter().any(|a| a.down_bps + a.up_bps > 0);
+    let amount = |a: &apps::App| -> f32 {
+        match (exact, busy) {
+            (true, true) => (a.down_bps + a.up_bps) as f32,
+            (true, false) => (a.total_down + a.total_up) as f32,
+            _ => a.conns as f32,
+        }
+    };
+    let most = list.iter().map(amount).fold(1.0f32, f32::max);
     for (i, app) in list.iter().enumerate() {
         let ry = y + i as f32 * (row_h + 4.0 * k);
-        let bar = (w * app.conns as f32 / most).max(row_h);
+        let bar = (w * amount(app) / most).max(row_h);
         g.fill_round(x, ry + 0.5 * k, bar, row_h - 1.0 * k, 4.0 * k, argb(VPN_INFO_BLUE, 0.16 * a));
-        let rate = apps::conns_text(app.conns);
+        let rate = if exact { apps::usage_text(app) } else { apps::conns_text(app.conns) };
         let rate_w = g.text_width(&rate, res.small) + 4.0 * k;
         g.text(&app.name, res.small, x + 5.0 * k, ry, w - rate_w - 14.0 * k, row_h, argb(TEXT, a), 0);
         g.text(&rate, res.small, x + w - rate_w - 4.0 * k, ry, rate_w, row_h, argb(MUTED, a), 2);
@@ -2222,10 +2234,20 @@ unsafe fn register_class(name: &str, proc_: WNDPROC, style: u32, bg: HBRUSH) {
 
 fn main() {
     unsafe {
-        // Only one copy at a time.
-        let _mutex = CreateMutexW(null(), 1, wide("Local\\PingWidgetSingleInstance").as_ptr());
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            return;
+        // Only one copy at a time. Started by "Exact app usage" (as administrator):
+        // the old copy is closing, so wait a few seconds for it to go.
+        let restarted = std::env::args().any(|a| a == "--restarted");
+        let name = wide("Local\\PingWidgetSingleInstance");
+        let mut _mutex = CreateMutexW(null(), 1, name.as_ptr());
+        let mut tries = 0;
+        while GetLastError() == ERROR_ALREADY_EXISTS {
+            tries += 1;
+            if !restarted || tries > 50 {
+                return;
+            }
+            CloseHandle(_mutex);
+            std::thread::sleep(Duration::from_millis(200));
+            _mutex = CreateMutexW(null(), 1, name.as_ptr());
         }
         SetProcessDPIAware();
         load_config();
@@ -2269,6 +2291,9 @@ fn main() {
         std::thread::spawn(traffic_loop);
         std::thread::spawn(dns_loop);
     std::thread::spawn(apps::apps_loop);
+        if restarted {
+            settings::open_at(4); // back where the button was, showing it's on
+        }
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

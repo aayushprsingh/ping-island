@@ -1,27 +1,49 @@
-// Which apps are online right now: the apps with internet connections open
-// (TCP, IPv4 and IPv6), most connections first. How much each one sends or
-// receives isn't available: Windows only counts network bytes per app for
-// programs running as administrator (and its per-process I/O counters don't
-// include network traffic). Only measured while someone is looking.
+// Which apps use the internet.
+//
+// As administrator (after "Exact app usage" in settings restarts the widget that way):
+// each app's download / upload speed right now and its total since the widget started,
+// from Windows' per-connection byte counters (TCP extended statistics, IPv4 and IPv6).
+// Windows only lets an administrator switch those counters on, so otherwise this
+// falls back to counting each app's open internet connections.
+//
+// Exact mode watches all the time (totals need it): every second while someone is
+// looking, every few seconds otherwise. Connection counts are only looked up while
+// someone is looking.
 
 use super::*;
 use std::collections::HashMap;
-use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_CONNECTIONS};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, GetPerTcp6ConnectionEStats, GetPerTcpConnectionEStats, SetPerTcp6ConnectionEStats, SetPerTcpConnectionEStats,
+    TcpConnectionEstatsData, MIB_TCP6ROW, MIB_TCPROW_LH, TCP_ESTATS_DATA_ROD_v0, TCP_ESTATS_DATA_RW_v0, TCP_TABLE_OWNER_PID_CONNECTIONS,
+};
 use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
 use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
 
 const SHOW: usize = 3; // apps listed
 const ESTABLISHED: u32 = 5;
 const SYSTEM: &str = "Windows services"; // processes Windows won't name for us
+const LOOK_MS: u64 = 1000; // exact mode: how often while someone is looking ...
+const WATCH_MS: u64 = 3000; // ... and otherwise (totals keep counting)
 
 #[derive(Clone)]
 pub struct App {
     pub name: String,
-    pub conns: usize, // open internet connections
+    pub conns: usize,    // open internet connections
+    pub down_bps: u64,   // exact mode: bytes per second right now
+    pub up_bps: u64,
+    pub total_down: u64, // exact mode: bytes since the widget started
+    pub total_up: u64,
 }
 
-/// The apps with the most connections; None until the first look.
+/// The apps to show; None until the first look.
 pub static TOP: Mutex<Option<Vec<App>>> = Mutex::new(None);
+
+/// Running as administrator: exact per-app bytes.
+pub fn exact() -> bool {
+    static ADMIN: OnceLock<bool> = OnceLock::new();
+    *ADMIN.get_or_init(|| unsafe { IsUserAnAdmin() != 0 })
+}
 
 /// Someone is looking: the island shows the apps view, or settings is open.
 fn wanted() -> bool {
@@ -29,38 +51,108 @@ fn wanted() -> bool {
     island || settings::is_open()
 }
 
+/// One open connection: its row in the form the statistics calls want.
+struct Conn {
+    pid: u32,
+    v6: bool,
+    row: [u32; 13], // MIB_TCPROW_LH (5 words) or MIB_TCP6ROW (13 words)
+}
+
 pub fn apps_loop() {
     let mut names: HashMap<String, String> = HashMap::new(); // exe path -> display name
     let me = std::process::id();
+    // Exact mode: last byte counts per connection, and each app's totals.
+    let mut seen: HashMap<(bool, [u32; 13]), (u64, u64)> = HashMap::new();
+    let mut totals: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut last = Instant::now();
     loop {
-        if !wanted() {
+        let looking = wanted();
+        if !exact() && !looking {
             *TOP.lock().unwrap() = None;
             std::thread::sleep(Duration::from_secs(1));
             continue;
         }
-        let mut by_name: HashMap<String, usize> = HashMap::new();
-        for (pid, n) in connections() {
-            if pid == me || pid == 0 {
-                continue;
+        let mut name_of = |pid: u32| match unsafe { exe_path(pid) } {
+            Some(path) => names.entry(path.clone()).or_insert_with(|| display_name(&path)).clone(),
+            None => SYSTEM.to_string(),
+        };
+        let conns: Vec<Conn> = connections().into_iter().filter(|c| c.pid != me && c.pid != 0).collect();
+        let mut apps: HashMap<String, App> = HashMap::new();
+
+        if exact() {
+            let secs = last.elapsed().as_secs_f64().max(0.2);
+            last = Instant::now();
+            let mut now_seen = HashMap::new();
+            let mut moved: HashMap<String, (u64, u64)> = HashMap::new(); // bytes this round per app
+            for c in &conns {
+                let name = name_of(c.pid);
+                slot(&mut apps, &name).conns += 1;
+                let key = (c.v6, c.row);
+                let counts = unsafe { read_counts(c) };
+                let (down, up) = match (counts, seen.get(&key)) {
+                    (Some(now), Some(&before)) => (now.0.saturating_sub(before.0), now.1.saturating_sub(before.1)),
+                    // Counting was off: switch it on; it counts from zero from now.
+                    (None, _) => {
+                        unsafe { enable_counts(c) };
+                        now_seen.insert(key, (0, 0));
+                        continue;
+                    }
+                    // Already counting when first seen (switched on by an earlier run):
+                    // those bytes came before this run, so they only set the start.
+                    (Some(_), None) => (0, 0),
+                };
+                now_seen.insert(key, counts.unwrap());
+                let m = moved.entry(name).or_default();
+                m.0 += down;
+                m.1 += up;
             }
-            let name = match unsafe { exe_path(pid) } {
-                Some(path) => names.entry(path.clone()).or_insert_with(|| display_name(&path)).clone(),
-                None => SYSTEM.to_string(),
-            };
-            *by_name.entry(name).or_default() += n; // an app's processes together (browsers have many)
+            seen = now_seen; // closed connections drop out
+            for (name, (down, up)) in moved {
+                let t = totals.entry(name.clone()).or_default();
+                t.0 += down;
+                t.1 += up;
+                let a = slot(&mut apps, &name);
+                a.down_bps = (down as f64 / secs) as u64;
+                a.up_bps = (up as f64 / secs) as u64;
+            }
+            for (name, &(down, up)) in &totals {
+                let a = slot(&mut apps, name);
+                a.total_down = down;
+                a.total_up = up;
+            }
+            let mut list: Vec<App> = apps.into_values().filter(|a| a.total_down + a.total_up > 0 || a.down_bps + a.up_bps > 0).collect();
+            // Busiest right now first, then the most used so far.
+            list.sort_by(|a, b| {
+                (b.down_bps + b.up_bps).cmp(&(a.down_bps + a.up_bps)).then((b.total_down + b.total_up).cmp(&(a.total_down + a.total_up)))
+            });
+            list.truncate(SHOW);
+            *TOP.lock().unwrap() = Some(list);
+        } else {
+            for c in &conns {
+                slot(&mut apps, &name_of(c.pid)).conns += 1; // an app's processes together
+            }
+            let mut list: Vec<App> = apps.into_values().collect();
+            // Most connections first; the unnamed system services last (they're always there).
+            list.sort_by(|a, b| (a.name == SYSTEM).cmp(&(b.name == SYSTEM)).then(b.conns.cmp(&a.conns)).then(a.name.cmp(&b.name)));
+            list.truncate(SHOW);
+            *TOP.lock().unwrap() = Some(list);
         }
-        let mut list: Vec<App> = by_name.into_iter().map(|(name, conns)| App { name, conns }).collect();
-        // Most connections first; the unnamed system services last (they're always there).
-        list.sort_by(|a, b| (a.name == SYSTEM).cmp(&(b.name == SYSTEM)).then(b.conns.cmp(&a.conns)).then(a.name.cmp(&b.name)));
-        list.truncate(SHOW);
-        *TOP.lock().unwrap() = Some(list);
-        std::thread::sleep(Duration::from_secs(2));
+        let wait = if !exact() { 2000 } else if looking { LOOK_MS } else { WATCH_MS };
+        std::thread::sleep(Duration::from_millis(wait));
     }
 }
-/// Open TCP connections to somewhere other than this PC, counted per process.
-fn connections() -> HashMap<u32, usize> {
-    let mut pids: HashMap<u32, usize> = HashMap::new();
-    for (af, row_size, remote_at, state_at, pid_at) in [(2u32, 24usize, 12usize, 0usize, 20usize), (23, 56, 24, 48, 52)] {
+
+/// An app's line in the list being built (its processes add up together).
+fn slot<'a>(apps: &'a mut HashMap<String, App>, name: &str) -> &'a mut App {
+    apps.entry(name.to_string())
+        .or_insert_with(|| App { name: name.to_string(), conns: 0, down_bps: 0, up_bps: 0, total_down: 0, total_up: 0 })
+}
+
+/// Open TCP connections to somewhere other than this PC.
+fn connections() -> Vec<Conn> {
+    let mut list = Vec::new();
+    for af in [2u32, 23] {
+        let (row_size, remote_at, state_at, pid_at) = if af == 2 { (24usize, 12usize, 0usize, 20usize) } else { (56, 24, 48, 52) };
         unsafe {
             let mut size = 0u32;
             GetExtendedTcpTable(null_mut(), &mut size, 0, af, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
@@ -79,13 +171,66 @@ fn connections() -> HashMap<u32, usize> {
                 let word = |at: usize| u32::from_ne_bytes(row[at..at + 4].try_into().unwrap());
                 let remote = &row[remote_at..remote_at + if af == 2 { 4 } else { 16 }];
                 let local_only = if af == 2 { remote[0] == 127 } else { remote[..15].iter().all(|&b| b == 0) && remote[15] == 1 };
-                if word(state_at) == ESTABLISHED && !local_only {
-                    *pids.entry(word(pid_at)).or_default() += 1;
+                if word(state_at) != ESTABLISHED || local_only {
+                    continue;
                 }
+                let mut r = [0u32; 13];
+                if af == 2 {
+                    // MIB_TCPROW_OWNER_PID starts with MIB_TCPROW: state, local addr/port, remote addr/port.
+                    for (w, slot) in r.iter_mut().enumerate().take(5) {
+                        *slot = word(w * 4);
+                    }
+                } else {
+                    // MIB_TCP6ROW is the state, then the owner-PID row's first 48 bytes.
+                    r[0] = word(state_at);
+                    for w in 0..12 {
+                        r[w + 1] = word(w * 4);
+                    }
+                }
+                list.push(Conn { pid: word(pid_at), v6: af == 23, row: r });
             }
         }
     }
-    pids
+    list
+}
+
+/// (bytes in, bytes out) since counting was switched on; None while it's off.
+unsafe fn read_counts(c: &Conn) -> Option<(u64, u64)> {
+    let mut rod: TCP_ESTATS_DATA_ROD_v0 = zeroed();
+    let size = size_of::<TCP_ESTATS_DATA_ROD_v0>() as u32;
+    let rod_p = &mut rod as *mut _ as *mut u8;
+    let err = if c.v6 {
+        GetPerTcp6ConnectionEStats(c.row.as_ptr() as *const MIB_TCP6ROW, TcpConnectionEstatsData, null_mut(), 0, 0, null_mut(), 0, 0, rod_p, 0, size)
+    } else {
+        GetPerTcpConnectionEStats(c.row.as_ptr() as *const MIB_TCPROW_LH, TcpConnectionEstatsData, null_mut(), 0, 0, null_mut(), 0, 0, rod_p, 0, size)
+    };
+    (err == 0).then_some((rod.DataBytesIn, rod.DataBytesOut))
+}
+
+/// Switches byte counting on for a connection (needs administrator).
+unsafe fn enable_counts(c: &Conn) {
+    let rw = TCP_ESTATS_DATA_RW_v0 { EnableCollection: 1 };
+    let rw_p = &rw as *const _ as *const u8;
+    let size = size_of::<TCP_ESTATS_DATA_RW_v0>() as u32;
+    if c.v6 {
+        SetPerTcp6ConnectionEStats(c.row.as_ptr() as *const MIB_TCP6ROW, TcpConnectionEstatsData, rw_p, 0, size, 0);
+    } else {
+        SetPerTcpConnectionEStats(c.row.as_ptr() as *const MIB_TCPROW_LH, TcpConnectionEstatsData, rw_p, 0, size, 0);
+    }
+}
+
+/// "Exact app usage": starts this exe again as administrator (Windows asks first),
+/// then this copy closes so the new one can take over. False if it didn't start.
+pub fn restart_as_admin() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let ok = unsafe {
+        ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide(&exe.display().to_string()).as_ptr(), wide("--restarted").as_ptr(), null(), SW_SHOWNORMAL)
+    } as isize
+        > 32;
+    if ok {
+        unsafe { PostMessageW(MAIN_HWND.load(Relaxed) as HWND, WM_CLOSE, 0, 0) };
+    }
+    ok
 }
 
 /// The program's file, if Windows lets us see it.
@@ -138,11 +283,24 @@ pub fn conns_text(n: usize) -> String {
     if n == 1 { "1 connection".into() } else { format!("{n} connections") }
 }
 
-/// For settings: "Google Chrome (12) · Telegram (3) · Claude (2)"
+/// Exact mode: "↓ 1.2 MB ↑ 58 KB · 456 MB" (speeds now, then the total so far).
+pub fn usage_text(a: &App) -> String {
+    format!(
+        "\u{2193} {}  \u{2191} {}  \u{00B7}  {}",
+        speed(a.down_bps),
+        speed(a.up_bps),
+        usage::size(a.total_down + a.total_up)
+    )
+}
+
+/// For settings: "Google Chrome ↓ 1.2 MB ↑ 58 KB · 456 MB  |  ..." or "Google Chrome (12) · ..."
 pub fn summary() -> String {
     match &*TOP.lock().unwrap() {
         None => "Looking\u{2026}".into(),
-        Some(list) if list.is_empty() => "No app is online right now".into(),
+        Some(list) if list.is_empty() => {
+            if exact() { "No app has used the internet yet".into() } else { "No app is online right now".into() }
+        }
+        Some(list) if exact() => list.iter().map(|a| format!("{}  {}", a.name, usage_text(a))).collect::<Vec<_>>().join("   |   "),
         Some(list) => list.iter().map(|a| format!("{} ({})", a.name, a.conns)).collect::<Vec<_>>().join("  \u{00B7}  "),
     }
 }

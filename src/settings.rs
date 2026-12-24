@@ -92,7 +92,9 @@ const ROWS: &[Row] = &[
     Row { page: 4, title: "Since the PC started", desc: "", ctl: Ctl::Info(1) },
     Row { page: 4, title: "Today", desc: "", ctl: Ctl::Info(2) },
     Row { page: 4, title: "This month", desc: "", ctl: Ctl::Info(3) },
-    Row { page: 4, title: "Apps online now (open connections)", desc: "", ctl: Ctl::Info(15) },
+    Row { page: 4, title: "", desc: "", ctl: Ctl::Info(15) },
+    Row { page: 4, title: "Exact app usage", desc: "Restarts it as admin", ctl: Ctl::Button("Turn on") },
+    Row { page: 4, title: "Exact app usage", desc: "", ctl: Ctl::Info(16) },
     // Speed test results: the title comes from the result too (empty title = info_title()).
     Row { page: 5, title: "", desc: "", ctl: Ctl::Info(4) },
     Row { page: 5, title: "", desc: "", ctl: Ctl::Info(5) },
@@ -262,6 +264,8 @@ fn shown(r: &Row) -> bool {
     match r.ctl {
         Ctl::Info(i @ 5..=9) => speedtest::RESULTS.lock().unwrap().len() > i - 4,
         Ctl::Info(i @ 11..=14) => outage::EVENTS.lock().unwrap().len() > i - 11,
+        Ctl::Info(16) => apps::exact(),                 // on: say so ...
+        Ctl::Button("Turn on") => !apps::exact(),       // ... off: the button to turn it on
         _ => true,
     }
 }
@@ -365,6 +369,8 @@ fn info_title(i: usize) -> String {
     match i {
         10 => return outage::summary().0,
         11..=14 => return outage_at(i - 11).map(|e| outage::title(&e)).unwrap_or_default(),
+        15 if apps::exact() => return "Apps now  \u{00B7}  speed, and total since the widget started".into(),
+        15 => return "Apps online now (open connections)".into(),
         _ => {}
     }
     let results = speedtest::RESULTS.lock().unwrap();
@@ -379,6 +385,7 @@ fn info_text(i: usize) -> String {
     match i {
         10 => return outage::summary().1,
         15 => return apps::summary(),
+        16 => return "On: running as administrator until the widget restarts".into(),
         11..=14 => return outage_at(i - 11).map(|e| e.detail).unwrap_or_default(),
         _ => {}
     }
@@ -565,6 +572,10 @@ fn button_at(page: usize, x: f32, y: f32) -> Option<usize> {
 fn press(label: &str) {
     if label == "Open log" {
         outage::open_log();
+        return;
+    }
+    if label == "Turn on" {
+        apps::restart_as_admin(); // if Windows' prompt is declined, nothing changes
         return;
     }
     alert(
@@ -828,6 +839,17 @@ pub unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 /// The settings window is open.
 pub fn is_open() -> bool {
     !SETTINGS_HWND.load(Relaxed).is_null()
+}
+
+/// Opens settings on a given tab.
+pub unsafe fn open_at(page: usize) {
+    open();
+    let hwnd = SETTINGS_HWND.load(Relaxed);
+    if !hwnd.is_null() {
+        ST.with(|s| s.borrow_mut().page = page.min(PAGES.len() - 1));
+        place_edits(hwnd);
+        InvalidateRect(hwnd, null(), 0);
+    }
 }
 
 pub unsafe fn open() {
