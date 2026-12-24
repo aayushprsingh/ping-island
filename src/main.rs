@@ -5,6 +5,7 @@
 #![windows_subsystem = "windows"]
 
 mod lan;
+mod outage;
 mod settings;
 mod speedtest;
 mod usage;
@@ -635,6 +636,7 @@ fn dns_loop() {
         if dns_works(&cfg.dns_name) {
             fails = 0;
             if DNS_DOWN.swap(false, Relaxed) {
+                outage::end(outage::Kind::Dns, None);
                 if cfg.alert_dns {
                     alert("Websites load again".into(), "DNS lookups work again.".into(), GOOD);
                 }
@@ -644,6 +646,8 @@ fn dns_loop() {
             // Only counts while the ping works; otherwise it's just "offline".
             fails += 1;
             if fails >= DNS_DOWN_AFTER && !DNS_DOWN.swap(true, Relaxed) {
+                let detail = format!("Ping worked, but {} couldn't be looked up", cfg.dns_name);
+                outage::begin(outage::Kind::Dns, detail, (fails as u64 - 1) * DNS_RETRY_S);
                 if cfg.alert_dns {
                     let text = "Ping works, but website names can't be looked up (DNS).";
                     alert("Websites won't load".into(), text.into(), BAD);
@@ -660,6 +664,7 @@ fn ping_loop() {
     let icmp = unsafe { IcmpCreateFile() };
     lan::init_thread();
     let (mut fails, mut offline_alerted, mut slow_alerted) = (0u32, false, false);
+    let mut offline_noted = false; // in the outage history
     let mut router_pingable = false; // the router has answered since it last ignored us
     let mut round = 0u32;
     let _ = PING_THREAD.set(std::thread::current());
@@ -710,6 +715,16 @@ fn ping_loop() {
         // Internet down / back.
         if ms < 0 {
             fails += 1;
+            if fails >= OFFLINE_AFTER && !offline_noted && !speedtest::busy_within(5) {
+                offline_noted = true;
+                let why = match router_ms {
+                    r if r >= 0 => "Router answered, so it was the internet provider or VPN".to_string(),
+                    -1 => "Router didn't answer either: Wi-Fi or router".to_string(),
+                    _ => format!("No reply from {}", cfg.host),
+                };
+                let ago = (fails - 1) as u64 * cfg.interval_s.max(1) as u64; // since the first failed ping
+                outage::begin(outage::Kind::Offline, why, ago);
+            }
             if fails >= OFFLINE_AFTER && !offline_alerted && cfg.alert_offline && !speedtest::busy_within(5) {
                 let text = match router_ms {
                     r if r >= 0 => "Your router answers, so it's the internet provider or VPN.".to_string(),
@@ -721,6 +736,10 @@ fn ping_loop() {
             }
         } else {
             fails = 0;
+            if offline_noted {
+                offline_noted = false;
+                outage::end(outage::Kind::Offline, None);
+            }
             if offline_alerted {
                 offline_alerted = false;
                 alert("Internet is back".into(), format!("{} ms to {}", ms, cfg.host), GOOD);
@@ -730,12 +749,15 @@ fn ping_loop() {
         if let Some(avg) = recent_avg(SLOW_FOR_S) {
             if avg > cfg.warn_ms as i32 && !slow_alerted && fails == 0 && !speedtest::busy_within(SLOW_FOR_S + 5) {
                 slow_alerted = true;
+                let detail = format!("Ping averaged {avg} ms (limit {} ms)", cfg.warn_ms);
+                outage::begin(outage::Kind::Slow, detail, SLOW_FOR_S);
                 if cfg.alert_slow {
                     let text = format!("Ping averaged {avg} ms for {SLOW_FOR_S} seconds (limit {} ms).", cfg.warn_ms);
                     alert("Connection is slow".into(), text, SLOW);
                 }
-            } else if avg <= cfg.warn_ms as i32 {
+            } else if avg <= cfg.warn_ms as i32 && slow_alerted {
                 slow_alerted = false;
+                outage::end(outage::Kind::Slow, None);
             }
         }
         let found = detect_vpn(&cfg.vpn_match);
@@ -747,12 +769,14 @@ fn ping_loop() {
                 (Some(old), None) => {
                     *VPN_LAST.lock().unwrap() = old.name.clone();
                     VPN_DROPPED.store(true, Relaxed);
+                    outage::begin(outage::Kind::Vpn, old.name.clone(), 0);
                     if cfg.alert_vpn {
                         let text = "The VPN dropped. Turned it off yourself? Click the bar.";
                         alert(format!("{} disconnected", old.name), text.into(), BAD);
                     }
                 }
                 (None, Some(new)) => {
+                    outage::end(outage::Kind::Vpn, None);
                     if VPN_DROPPED.swap(false, Relaxed) && cfg.alert_vpn {
                         alert(format!("{} reconnected", new.name), "The VPN is connected again.".into(), GOOD);
                     }
@@ -1851,6 +1875,7 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             // One click says "I turned the VPN off on purpose": red goes gray.
             if VPN_DROPPED.swap(false, Relaxed) {
+                outage::end(outage::Kind::Vpn, Some("cleared on the bar: turned off on purpose?"));
                 update_tray(hwnd);
                 render(hwnd);
                 settings::refresh();
@@ -1885,9 +1910,14 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             _ => {}
         },
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => render(hwnd),
-        WM_ENDSESSION => usage::save(), // Windows is shutting down / signing out
+        WM_ENDSESSION => {
+            // Windows is shutting down / signing out
+            usage::save();
+            outage::close_all();
+        }
         WM_DESTROY => {
             usage::save();
+            outage::close_all();
             Shell_NotifyIconW(NIM_DELETE, &tray_data(hwnd));
             PostQuitMessage(0);
         }
@@ -1953,6 +1983,7 @@ fn main() {
         std::thread::spawn(location_loop);
         usage::load();
     speedtest::load();
+    outage::load();
         std::thread::spawn(traffic_loop);
         std::thread::spawn(dns_loop);
 

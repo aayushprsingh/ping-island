@@ -51,6 +51,7 @@ const PAGES: &[Page] = &[
     Page { name: "Alerts", icon: 0xEA8F, color: SLOW, subtitle: "Pop up from the bar when something goes wrong" },
     Page { name: "Data", icon: 0xE896, color: 0x6FA8FF, subtitle: "Data used over Wi-Fi and Ethernet" },
     Page { name: "Speed test", icon: 0xEC4A, color: ACCENT, subtitle: "Newest first. Start one from the gauge in the island" },
+    Page { name: "Outages", icon: 0xE81C, color: BAD, subtitle: "Drops and slow spells, newest first" },
 ];
 
 #[derive(Clone, Copy)]
@@ -58,7 +59,7 @@ enum Ctl {
     Text(usize),   // index into State::edits
     Slider(usize), // index into SLIDERS / State::value
     Toggle(usize), // index into State::toggles
-    Info(usize),   // read-only text from info_text(): 0 = VPN found now, 1-3 = data used, 4-9 = speed tests
+    Info(usize),   // read-only text from info_text(): 0 = VPN found now, 1-3 = data used, 4-9 = speed tests, 10-14 = outages
     Button(&'static str), // a push button with this label (see press())
 }
 
@@ -95,6 +96,13 @@ const ROWS: &[Row] = &[
     Row { page: 5, title: "", desc: "", ctl: Ctl::Info(7) },
     Row { page: 5, title: "", desc: "", ctl: Ctl::Info(8) },
     Row { page: 5, title: "", desc: "", ctl: Ctl::Info(9) },
+    // Outages: a 7-day summary, the latest four, and the full log.
+    Row { page: 6, title: "", desc: "", ctl: Ctl::Info(10) },
+    Row { page: 6, title: "", desc: "", ctl: Ctl::Info(11) },
+    Row { page: 6, title: "", desc: "", ctl: Ctl::Info(12) },
+    Row { page: 6, title: "", desc: "", ctl: Ctl::Info(13) },
+    Row { page: 6, title: "", desc: "", ctl: Ctl::Info(14) },
+    Row { page: 6, title: "Full log", desc: "Every outage, with exact times", ctl: Ctl::Button("Open log") },
 ];
 
 struct SliderDef {
@@ -208,7 +216,8 @@ fn page_rows(page: usize) -> impl Iterator<Item = (usize, &'static Row)> {
 /// Speed test cards past the first only show when there is a result for them.
 fn shown(r: &Row) -> bool {
     match r.ctl {
-        Ctl::Info(i) if i >= 5 => speedtest::RESULTS.lock().unwrap().len() > i - 4,
+        Ctl::Info(i @ 5..=9) => speedtest::RESULTS.lock().unwrap().len() > i - 4,
+        Ctl::Info(i @ 11..=14) => outage::EVENTS.lock().unwrap().len() > i - 11,
         _ => true,
     }
 }
@@ -299,7 +308,17 @@ unsafe fn draw(g: &Gfx) {
     }
 }
 
+/// The newest outages first: number `n` (0 = latest).
+fn outage_at(n: usize) -> Option<outage::Event> {
+    outage::EVENTS.lock().unwrap().iter().rev().nth(n).cloned()
+}
+
 fn info_title(i: usize) -> String {
+    match i {
+        10 => return outage::summary().0,
+        11..=14 => return outage_at(i - 11).map(|e| outage::title(&e)).unwrap_or_default(),
+        _ => {}
+    }
     let results = speedtest::RESULTS.lock().unwrap();
     match results.get(i.saturating_sub(4)) {
         Some(e) => speedtest::entry_title(e),
@@ -309,6 +328,11 @@ fn info_title(i: usize) -> String {
 
 fn info_text(i: usize) -> String {
     use usage::{line, SINCE_START_DOWN, SINCE_START_UP, USAGE};
+    match i {
+        10 => return outage::summary().1,
+        11..=14 => return outage_at(i - 11).map(|e| e.detail).unwrap_or_default(),
+        _ => {}
+    }
     if i >= 4 {
         let results = speedtest::RESULTS.lock().unwrap();
         return match results.get(i - 4) {
@@ -410,8 +434,12 @@ fn button_at(page: usize, x: f32, y: f32) -> Option<usize> {
     })
 }
 
-/// What a button does. (Only one button so far: the test alert.)
-fn press() {
+/// What a button does.
+fn press(label: &str) {
+    if label == "Open log" {
+        outage::open_log();
+        return;
+    }
     alert(
         "Test alert".into(),
         "Ping Widget alerts work. Real alerts look like this.".into(),
@@ -563,9 +591,11 @@ pub unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 ST.with(|s| s.borrow_mut().drag = Some(i));
                 SetCapture(hwnd);
                 drag_to(hwnd, x);
-            } else if button_at(page, x, y).is_some() {
+            } else if let Some(j) = button_at(page, x, y) {
                 SetFocus(hwnd);
-                press();
+                if let Some((_, Row { ctl: Ctl::Button(label), .. })) = page_rows(page).nth(j) {
+                    press(label);
+                }
             } else if let Some(i) = toggle_at(page, x, y) {
                 SetFocus(hwnd);
                 ST.with(|s| {
