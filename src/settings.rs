@@ -28,7 +28,6 @@ const TRACK: u32 = 0x5A5A5A;
 const THUMB: u32 = 0x454545;
 const SWITCH_OFF: u32 = 0x9A9A9A;
 const KNOB_ON: u32 = 0x101010;
-const ACCENT: u32 = 0x3BDDE6;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CTLCOLOREDIT: u32 = 0x0133;
@@ -50,8 +49,9 @@ const PAGES: &[Page] = &[
     Page { name: "VPN", icon: 0xE72E, color: 0x6FA8FF, subtitle: "How the VPN is found" },
     Page { name: "Alerts", icon: 0xEA8F, color: SLOW, subtitle: "Pop up from the bar when something goes wrong" },
     Page { name: "Data", icon: 0xE896, color: 0x6FA8FF, subtitle: "Data used over Wi-Fi and Ethernet" },
-    Page { name: "Speed test", icon: 0xEC4A, color: ACCENT, subtitle: "Newest first. Start one from the gauge in the island" },
+    Page { name: "Speed test", icon: 0xEC4A, color: 0x3BDDE6, subtitle: "Newest first. Start one from the gauge in the island" },
     Page { name: "Outages", icon: 0xE81C, color: BAD, subtitle: "Drops and slow spells, newest first" },
+    Page { name: "Appearance", icon: 0xE790, color: 0xFF7AC6, subtitle: "Colours and glass" },
 ];
 
 #[derive(Clone, Copy)]
@@ -106,6 +106,8 @@ const ROWS: &[Row] = &[
     Row { page: 6, title: "", desc: "", ctl: Ctl::Info(13) },
     Row { page: 6, title: "", desc: "", ctl: Ctl::Info(14) },
     Row { page: 6, title: "Full log", desc: "Every outage, with exact times", ctl: Ctl::Button("Open log") },
+    Row { page: 7, title: "Accent colour", desc: "Island edge, buttons, switches", ctl: Ctl::Choice(1) },
+    Row { page: 7, title: "See-through", desc: "Desktop showing through", ctl: Ctl::Slider(3) },
 ];
 
 struct SliderDef {
@@ -115,26 +117,28 @@ struct SliderDef {
     unit: &'static str,
 }
 
-const SLIDERS: [SliderDef; 3] = [
+const SLIDERS: [SliderDef; 4] = [
     SliderDef { min: 1, max: 30, step: 1, unit: "s" },
     SliderDef { min: 20, max: 500, step: 10, unit: "ms" },
     SliderDef { min: 1, max: GRAPH_MAX_MIN, step: 1, unit: "min" },
+    SliderDef { min: 0, max: SEE_THROUGH_MAX, step: 2, unit: "%" },
 ];
 
 /// The options of each Choice control.
 fn choice_options(i: usize) -> Vec<&'static str> {
     match i {
-        _ => POSITIONS.iter().map(|p| p.0).collect(),
+        0 => POSITIONS.iter().map(|p| p.0).collect(),
+        _ => ACCENTS.iter().map(|a| a.0).collect(),
     }
 }
-const CHOICES: usize = 1;
+const CHOICES: usize = 2;
 
 // ---- State (UI thread only) ----
 struct State {
     page: usize,
     hover: Option<usize>, // hovered tab
     drag: Option<usize>,  // slider being dragged
-    value: [u32; 3],
+    value: [u32; 4],
     toggles: [bool; 6],
     edits: [HWND; 4],
     choice: [u32; CHOICES],
@@ -142,7 +146,7 @@ struct State {
 
 thread_local! {
     static ST: RefCell<State> = const {
-        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2], toggles: [false; 6], edits: [null_mut(); 4], choice: [0; CHOICES] })
+        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2, 8], toggles: [false; 6], edits: [null_mut(); 4], choice: [0; CHOICES] })
     };
 }
 
@@ -281,7 +285,7 @@ unsafe fn draw(g: &Gfx) {
         let (x, y, w, h) = (x * k, y * k, w * k, h * k);
         if i == page {
             g.fill_round(x, y, w, h, 6.0 * k, argb(NAV_SELECTED, 1.0));
-            g.fill_round(x, y + 11.0 * k, 3.0 * k, h - 22.0 * k, 1.5 * k, argb(ACCENT, 1.0));
+            g.fill_round(x, y + 11.0 * k, 3.0 * k, h - 22.0 * k, 1.5 * k, argb(accent(), 1.0));
         } else if hover == Some(i) {
             g.fill_round(x, y, w, h, 6.0 * k, argb(NAV_HOVER, 1.0));
         }
@@ -395,7 +399,7 @@ unsafe fn draw_control(g: &Gfx, j: usize, ctl: Ctl) {
             g.fill_round(x, y, w, h, 5.0 * k, argb(FIELD, 1.0));
             g.stroke_round(x, y, w, h, 5.0 * k, argb(FIELD_EDGE, 1.0));
             if focused {
-                g.fill_round(x + 1.0 * k, y + h - 2.5 * k, w - 2.0 * k, 2.0 * k, 1.0 * k, argb(ACCENT, 1.0));
+                g.fill_round(x + 1.0 * k, y + h - 2.5 * k, w - 2.0 * k, 2.0 * k, 1.0 * k, argb(accent(), 1.0));
             }
         }
         Ctl::Slider(i) => {
@@ -408,9 +412,9 @@ unsafe fn draw_control(g: &Gfx, j: usize, ctl: Ctl) {
             let label = format!("{v} {}", def.unit);
             g.text(&label, f.body, tx - 82.0 * k, ty - 11.0 * k, 66.0 * k, 22.0 * k, argb(TEXT, 1.0), 2);
             g.fill_round(tx, ty - 2.0 * k, tw, 4.0 * k, 2.0 * k, argb(TRACK, 1.0));
-            g.fill_round(tx, ty - 2.0 * k, (pos - tx).max(4.0 * k), 4.0 * k, 2.0 * k, argb(ACCENT, 1.0));
+            g.fill_round(tx, ty - 2.0 * k, (pos - tx).max(4.0 * k), 4.0 * k, 2.0 * k, argb(accent(), 1.0));
             circle(g, pos, ty, 10.0 * k, argb(THUMB, 1.0));
-            circle(g, pos, ty, 6.0 * k, argb(ACCENT, 1.0));
+            circle(g, pos, ty, 6.0 * k, argb(accent(), 1.0));
         }
         Ctl::Toggle(i) => {
             let on = ST.with(|s| s.borrow().toggles[i]);
@@ -419,7 +423,7 @@ unsafe fn draw_control(g: &Gfx, j: usize, ctl: Ctl) {
             let label = if on { "On" } else { "Off" };
             g.text(label, f.body, x - 62.0 * k, y, 50.0 * k, h, argb(TEXT, 1.0), 2);
             if on {
-                g.fill_round(x, y, w, h, h / 2.0, argb(ACCENT, 1.0));
+                g.fill_round(x, y, w, h, h / 2.0, argb(accent(), 1.0));
                 circle(g, x + w - h / 2.0, y + h / 2.0, 6.0 * k, argb(KNOB_ON, 1.0));
             } else {
                 g.stroke_round(x, y, w, h, h / 2.0, argb(SWITCH_OFF, 1.0));
@@ -439,12 +443,21 @@ unsafe fn draw_control(g: &Gfx, j: usize, ctl: Ctl) {
             let (lx, rx) = (x + arrow / 2.0 + 1.5 * k, x + w - arrow / 2.0 - 1.5 * k);
             g.stroke(&[(lx + s / 2.0, cy - s), (lx - s / 2.0, cy), (lx + s / 2.0, cy + s)], argb(MUTED, 1.0), 1.6 * k);
             g.stroke(&[(rx - s / 2.0, cy - s), (rx + s / 2.0, cy), (rx - s / 2.0, cy + s)], argb(MUTED, 1.0), 1.6 * k);
-            g.text(options.get(v).copied().unwrap_or("?"), f.body, x + arrow, y, w - arrow * 2.0, h, argb(TEXT, 1.0), 1);
+            let name = options.get(v).copied().unwrap_or("?");
+            if i == 1 {
+                let tw = g.text_width(name, f.body);
+                let r = 5.0 * k;
+                let dx = x + w / 2.0 - (tw + r * 2.0 + 8.0 * k) / 2.0;
+                circle(g, dx + r, y + h / 2.0, r, argb(ACCENTS[v.min(ACCENTS.len() - 1)].1, 1.0));
+                g.text(name, f.body, dx + r * 2.0 + 8.0 * k, y, tw + 4.0 * k, h, argb(TEXT, 1.0), 0);
+            } else {
+                g.text(name, f.body, x + arrow, y, w - arrow * 2.0, h, argb(TEXT, 1.0), 1);
+            }
         }
         Ctl::Button(label) => {
             let (x, y, w, h) = button_rect(j);
             let (x, y, w, h) = (x * k, y * k, w * k, h * k);
-            g.fill_round(x, y, w, h, 5.0 * k, argb(ACCENT, 1.0));
+            g.fill_round(x, y, w, h, 5.0 * k, argb(accent(), 1.0));
             g.text(label, f.body, x, y, w, h, argb(KNOB_ON, 1.0), 1);
         }
     }
@@ -529,6 +542,7 @@ unsafe fn apply(hwnd: HWND) {
     cfg.interval_s = value[0];
     cfg.warn_ms = value[1];
     cfg.graph_min = value[2];
+    cfg.see_through = value[3];
     cfg.bar_traffic = toggles[0];
     cfg.alert_vpn = toggles[1];
     cfg.alert_offline = toggles[2];
@@ -536,6 +550,7 @@ unsafe fn apply(hwnd: HWND) {
     cfg.alert_windows = toggles[4];
     cfg.alert_dns = toggles[5];
     cfg.position = choice[0];
+    cfg.accent = choice[1];
     apply_config(cfg);
     InvalidateRect(hwnd, null(), 0);
 }
@@ -732,9 +747,9 @@ pub unsafe fn open() {
         s.page = 0;
         s.hover = None;
         s.drag = None;
-        s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min)];
+        s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min), snap(3, cfg.see_through)];
         s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns];
-        s.choice = [cfg.position];
+        s.choice = [cfg.position, cfg.accent];
     });
 
     let k = scale();

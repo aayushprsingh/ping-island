@@ -74,7 +74,6 @@ const LOCATION_PATH: &str = "/json";
 const LOCATION_REFRESH_S: u64 = 120;
 
 const GLASS: u32 = 0x1C1C22;
-const GLASS_ALPHA: f32 = 0.92;
 const EDGE: u32 = 0xFFFFFF;
 const EDGE_ALPHA: f32 = 0.14;
 const TEXT: u32 = 0xF2F2F5;
@@ -87,7 +86,28 @@ const VPN_ON: u32 = GOOD; // connected
 const VPN_OFF: u32 = 0x6A6A74; // no VPN
 const VPN_INFO_BLUE: u32 = 0x6FA8FF; // download in the graph
 const UPLOAD_PURPLE: u32 = 0xB48CFF; // upload in the graph
-const PIN_EDGE: u32 = 0x3BDDE6; // island edge while pinned open (same accent as settings)
+/// Accent colours to pick from on the Appearance tab: the pinned island's edge, the
+/// speed test's button and the settings window's switches, sliders and tab marker.
+const ACCENTS: [(&str, u32); 7] = [
+    ("Cyan", 0x3BDDE6),
+    ("Blue", 0x5B9DFF),
+    ("Purple", 0xB48CFF),
+    ("Pink", 0xFF7AC6),
+    ("Orange", 0xFF9F43),
+    ("Green", 0x4ADE80),
+    ("White", 0xE8E8E8),
+];
+const SEE_THROUGH_MAX: u32 = 60; // % the glass can be made see-through
+
+/// The chosen accent colour.
+fn accent() -> u32 {
+    ACCENTS[(CONFIG.lock().unwrap().accent as usize).min(ACCENTS.len() - 1)].1
+}
+
+/// How opaque the glass is (the setting is how see-through it is).
+fn glass_alpha() -> f32 {
+    1.0 - CONFIG.lock().unwrap().see_through.min(SEE_THROUGH_MAX) as f32 / 100.0
+}
 const VPN_DROPPED_COLOR: u32 = BAD; // dropped without being turned off (until reconnect or a click)
 
 // Adapter names that usually mean "this is a VPN" (lower case).
@@ -132,10 +152,12 @@ struct Config {
     alert_dns: bool,     // notify when DNS stops / starts working
     graph_view: u32,     // island graph: 0 = ping + traffic, 1 = ping, 2 = traffic, 3 = apps (click the graph to switch)
     position: u32,       // where the bar sits: see POSITIONS
+    accent: u32,         // index into ACCENTS
+    see_through: u32,    // % the glass lets the desktop show through
 }
 
 static CONFIG: Mutex<Config> =
-    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, graph_view: 0, position: 0 });
+    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, graph_view: 0, position: 0, accent: 0, see_through: 8 });
 static TRAFFIC: Mutex<VecDeque<(Instant, u64, u64)>> = Mutex::new(VecDeque::new()); // (when, up B/s, down B/s), every second
 static DNS_DOWN: AtomicBool = AtomicBool::new(false); // lookups failing while the ping works
 static PING_THREAD: OnceLock<std::thread::Thread> = OnceLock::new(); // woken early when settings change
@@ -285,6 +307,8 @@ fn load_config() {
                 "alert_dns" => cfg.alert_dns = v == "1",
                 "graph_view" => cfg.graph_view = v.parse().unwrap_or(0).min(3),
                 "position" => cfg.position = v.parse().unwrap_or(0).min(POSITIONS.len() as u32 - 1),
+                "accent" => cfg.accent = v.parse().unwrap_or(0).min(ACCENTS.len() as u32 - 1),
+                "see_through" => cfg.see_through = v.parse().unwrap_or(8).min(SEE_THROUGH_MAX),
                 _ => {}
             }
         }
@@ -313,10 +337,10 @@ fn apply_config(cfg: Config) {
 
 fn save_config(cfg: &Config) {
     let text = format!(
-        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\ngraph_view={}\nposition={}\n",
+        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\ngraph_view={}\nposition={}\naccent={}\nsee_through={}\n",
         cfg.host, cfg.interval_s, cfg.warn_ms, cfg.vpn_match, cfg.graph_min, cfg.bar_traffic as u8,
         cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_windows as u8, cfg.router,
-        cfg.dns_name, cfg.alert_dns as u8, cfg.graph_view, cfg.position
+        cfg.dns_name, cfg.alert_dns as u8, cfg.graph_view, cfg.position, cfg.accent, cfg.see_through
     );
     let _ = std::fs::write(config_path(), text);
 }
@@ -1041,10 +1065,10 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 unsafe fn draw(g: &Gfx, w: f32, h: f32, e: f32) {
     let k = scale();
     let radius = lerp(PILL_H / 2.0, ISLAND_RADIUS, e) * k;
-    g.fill_round(0.5, 0.5, w - 1.0, h - 1.0, radius, argb(GLASS, GLASS_ALPHA));
+    g.fill_round(0.5, 0.5, w - 1.0, h - 1.0, radius, argb(GLASS, glass_alpha()));
     if PINNED.load(Relaxed) && e > 0.0 {
         // Pinned open: the edge glows in the accent colour.
-        g.stroke_round(0.75, 0.75, w - 1.5, h - 1.5, radius, argb(PIN_EDGE, 0.55 * e));
+        g.stroke_round(0.75, 0.75, w - 1.5, h - 1.5, radius, argb(accent(), 0.55 * e));
     } else {
         g.stroke_round(0.5, 0.5, w - 1.0, h - 1.0, radius, argb(EDGE, EDGE_ALPHA));
     }
@@ -1161,7 +1185,7 @@ unsafe fn draw_speed(g: &Gfx, w: f32, a: f32) {
         let bw = g.text_width(label, res.small_bold) + 20.0 * k;
         let b = [right - bw, foot_y - 2.0 * k, bw, bh];
         let (fill, alpha) = match (primary, mouse_over(b)) {
-            (true, hot) => (PIN_EDGE, if hot { 0.45 } else { 0.30 }),
+            (true, hot) => (accent(), if hot { 0.45 } else { 0.30 }),
             (false, hot) => (0xFFFFFF, if hot { 0.20 } else { 0.10 }),
         };
         g.fill_round(b[0], b[1], bw, bh, bh / 2.0, argb(fill, alpha * a));
