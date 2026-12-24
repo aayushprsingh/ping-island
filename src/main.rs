@@ -49,8 +49,13 @@ const PILL_TRAFFIC_W: f32 = 132.0; // extra bar width when it shows upload/downl
 const PILL_PING_W: f32 = 58.0; // room for "1703 ms" in the bar
 const PILL_SPEED_W: f32 = 60.0; // room for each of "↑ 999 KB" / "↓ 1.2 MB"
 const PILL_H: f32 = 26.0;
-const ISLAND_W: f32 = 264.0;
-const ISLAND_H: f32 = 162.0;
+const ISLAND_W: f32 = 288.0;
+const ISLAND_H: f32 = 196.0;
+// The graph area (island y, logical): a label line, then the graph under it.
+const GRAPH_LABEL_Y: f32 = 100.0;
+const GRAPH_Y: f32 = 118.0;
+const GRAPH_H: f32 = 40.0;
+const FOOT_Y: f32 = 172.0; // footer line, island and speed test screen
 const ISLAND_RADIUS: f32 = 20.0;
 const MARGIN: f32 = 6.0; // gap between widget and the taskbar / screen edge
 
@@ -1257,7 +1262,7 @@ unsafe fn draw_speed(g: &Gfx, w: f32, a: f32) {
     }
 
     // Two gauges: download and upload, each with its ping under load below.
-    let (r, cy) = (27.0 * k, 66.0 * k);
+    let (r, cy) = (30.0 * k, 78.0 * k);
     let ping = |ms: Option<f64>, active: bool| match ms {
         Some(ms) => format!("loaded ping {ms:.0} ms"),
         None if active => "loaded ping \u{2026}".to_string(),
@@ -1287,7 +1292,7 @@ unsafe fn draw_speed(g: &Gfx, w: f32, a: f32) {
     let sep_w = g.text_width("\u{00B7}", res.small);
     let sizes: Vec<(f32, f32)> = items.iter().map(|(lb, v, _)| (g.text_width(lb, res.small), g.text_width(v, res.small))).collect();
     let total: f32 = sizes.iter().map(|(lw, vw)| lw + gap + vw).sum::<f32>() + 2.0 * (sep_w + 2.0 * sep_gap);
-    let (sy, sh) = (118.0 * k, 14.0 * k);
+    let (sy, sh) = (142.0 * k, 14.0 * k);
     let mut x = (w - total) / 2.0;
     for (n, ((lb, v, color), (lw, vw))) in items.iter().zip(&sizes).enumerate() {
         if n > 0 {
@@ -1301,7 +1306,7 @@ unsafe fn draw_speed(g: &Gfx, w: f32, a: f32) {
         x += vw;
     }
     // Footer: what's happening on the left, the buttons on the right.
-    let foot_y = 138.0 * k;
+    let foot_y = FOOT_Y * k;
     let bh = 18.0 * k;
     let button = |label: &str, right: f32, primary: bool| -> [f32; 4] {
         let bw = g.text_width(label, res.small_bold) + 20.0 * k;
@@ -1343,7 +1348,7 @@ unsafe fn draw_speed(g: &Gfx, w: f32, a: f32) {
 unsafe fn draw_apps(g: &Gfx, x: f32, y: f32, w: f32, a: f32) {
     let k = scale();
     let res = RES.get().unwrap();
-    let row_h = 12.0 * k;
+    let row_h = 16.0 * k;
     let top = apps::TOP.lock().unwrap().clone();
     let list = match top {
         None => {
@@ -1358,7 +1363,7 @@ unsafe fn draw_apps(g: &Gfx, x: f32, y: f32, w: f32, a: f32) {
     };
     let most = list.iter().map(|a| a.conns).max().unwrap_or(1).max(1) as f32;
     for (i, app) in list.iter().enumerate() {
-        let ry = y + i as f32 * (row_h + 0.5 * k);
+        let ry = y + i as f32 * (row_h + 4.0 * k);
         let bar = (w * app.conns as f32 / most).max(row_h);
         g.fill_round(x, ry + 0.5 * k, bar, row_h - 1.0 * k, 4.0 * k, argb(VPN_INFO_BLUE, 0.16 * a));
         let rate = apps::conns_text(app.conns);
@@ -1554,7 +1559,8 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     }
 
     // Ping history graph.
-    let (gx, gy, gh) = (pad, 100.0 * k, 32.0 * k);
+    let (gx, gy, gh) = (pad, GRAPH_Y * k, GRAPH_H * k);
+    let label_y = GRAPH_LABEL_Y * k; // own line above the graph, so the lines never cross the text
     // Pings from the last `graph_min` minutes, grouped into buckets so long spans
     // still draw quickly. Each bucket keeps its worst ping; any failure marks it failed.
     let span = cfg.graph_min.max(1) as f32 * 60.0;
@@ -1593,13 +1599,13 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
 
     // Which view, top-left; traffic scale, top-right. Drawn first so the lines go over them.
     if apps_view {
-        draw_apps(g, gx, gy - 4.0 * k, inner, a);
+        draw_apps(g, gx, label_y, inner, a);
     } else {
         let used = usage::SINCE_START_DOWN.load(Relaxed) + usage::SINCE_START_UP.load(Relaxed);
         let used_text = format!("Since PC start  {}", usage::size(used));
-        g.text(&used_text, res.small, gx, gy - 4.0 * k, inner / 2.0 + 10.0 * k, 12.0 * k, argb(MUTED, 0.75 * a), 0);
+        g.text(&used_text, res.small, gx, label_y, inner / 2.0 + 10.0 * k, 12.0 * k, argb(MUTED, 0.75 * a), 0);
         if !show_traffic {
-            g.text("ping only", res.small, gx + inner / 2.0, gy - 4.0 * k, inner / 2.0, 12.0 * k, argb(MUTED, 0.55 * a), 2);
+            g.text("ping only", res.small, gx + inner / 2.0, label_y, inner / 2.0, 12.0 * k, argb(MUTED, 0.55 * a), 2);
         }
     }
 
@@ -1637,7 +1643,7 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
             g.stroke(&up, argb(UPLOAD_PURPLE, 0.5 * strong * a), 1.0 * k);
         }
         // Legend + scale, right-aligned: "↓ ↑  top 1.8 MB/s" with the arrows in their line colours.
-        let (ly, lh) = (gy - 4.0 * k, 12.0 * k);
+        let (ly, lh) = (label_y, 12.0 * k);
         let scale = format!("top {}/s", speed(peak));
         let sw = g.text_width(&scale, res.small) + 2.0 * k;
         let aw = g.text_width("\u{2193}", res.small_bold) + 2.0 * k;
@@ -1677,7 +1683,7 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
         let avg = if ok.is_empty() { "-".into() } else { format!("{} ms", ok.iter().sum::<i32>() / ok.len() as i32) };
         footer = format!("avg {avg} \u{00B7} loss {loss}%");
     }
-    let foot_y = 138.0 * k;
+    let foot_y = FOOT_Y * k;
     let left_w = g.text_width(&footer, res.small) + 4.0 * k;
     g.text(&footer, res.small, pad, foot_y, left_w, 14.0 * k, argb(MUTED, a), 0);
     let (up, down) = (speed(UP_BPS.load(Relaxed)), speed(DOWN_BPS.load(Relaxed)));
@@ -2070,7 +2076,7 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             // A click on the island's graph switches ping + traffic / ping / traffic / apps.
             let k = scale();
             let (cx, cy) = ((lp & 0xFFFF) as i16 as f32, ((lp >> 16) & 0xFFFF) as i16 as f32);
-            if f32::from_bits(ANIM.load(Relaxed)) >= 0.99 && cy >= 94.0 * k && cy <= 134.0 * k && cx >= 0.0 {
+            if f32::from_bits(ANIM.load(Relaxed)) >= 0.99 && cy >= (GRAPH_LABEL_Y - 2.0) * k && cy <= (GRAPH_Y + GRAPH_H + 2.0) * k && cx >= 0.0 {
                 let mut cfg = CONFIG.lock().unwrap().clone();
                 cfg.graph_view = (cfg.graph_view + 1) % 4;
                 apply_config(cfg);
@@ -2090,7 +2096,7 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             // switched the graph if it landed there, so switch that back.
             let k = scale();
             let cy = ((lp >> 16) & 0xFFFF) as i16 as f32;
-            if f32::from_bits(ANIM.load(Relaxed)) >= 0.99 && !alert_on() && !speedtest::screen() && cy >= 94.0 * k && cy <= 134.0 * k {
+            if f32::from_bits(ANIM.load(Relaxed)) >= 0.99 && !alert_on() && !speedtest::screen() && cy >= (GRAPH_LABEL_Y - 2.0) * k && cy <= (GRAPH_Y + GRAPH_H + 2.0) * k {
                 let mut cfg = CONFIG.lock().unwrap().clone();
                 cfg.graph_view = (cfg.graph_view + 3) % 4;
                 apply_config(cfg);
