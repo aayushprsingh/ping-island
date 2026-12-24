@@ -1316,7 +1316,6 @@ unsafe fn render(hwnd: HWND) {
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as *mut c_void, 0);
     let m = (MARGIN * k) as i32;
     let pos = POINT { x: wa.right - m - wi, y: wa.bottom - m - hi };
-
     let screen = GetDC(null_mut());
     let mem = CreateCompatibleDC(screen);
     let mut bi: BITMAPINFO = zeroed();
@@ -1383,7 +1382,8 @@ unsafe fn anim_step(hwnd: HWND) {
     let t = f32::from_bits(ANIM.load(Relaxed));
     let m = f32::from_bits(MODE.load(Relaxed));
     let step = 15.0 / ANIM_MS;
-    let next = if target > t { (t + step).min(1.0) } else { (t - step).max(0.0) };
+    // (Already there: stay. Stepping down from 1.0 here made the open island hiccup.)
+    let next = if target > t { (t + step).min(1.0) } else if target < t { (t - step).max(0.0) } else { t };
     // Island <-> alert card morphs while open; from the bar it just opens as the right one.
     let m_next = if t == 0.0 {
         m_target
