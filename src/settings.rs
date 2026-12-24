@@ -50,6 +50,7 @@ const PAGES: &[Page] = &[
     Page { name: "VPN", icon: 0xE72E, color: 0x6FA8FF, subtitle: "How the VPN is found" },
     Page { name: "Alerts", icon: 0xEA8F, color: SLOW, subtitle: "Pop up from the bar when something goes wrong" },
     Page { name: "Data", icon: 0xE896, color: 0x6FA8FF, subtitle: "Data used over Wi-Fi and Ethernet" },
+    Page { name: "Speed test", icon: 0xEC4A, color: ACCENT, subtitle: "Newest first. Start one from the gauge in the island" },
 ];
 
 #[derive(Clone, Copy)]
@@ -57,7 +58,7 @@ enum Ctl {
     Text(usize),   // index into State::edits
     Slider(usize), // index into SLIDERS / State::value
     Toggle(usize), // index into State::toggles
-    Info(usize),   // read-only text from info_text(): 0 = VPN found now, 1-3 = data used
+    Info(usize),   // read-only text from info_text(): 0 = VPN found now, 1-3 = data used, 4-9 = speed tests
     Button(&'static str), // a push button with this label (see press())
 }
 
@@ -87,6 +88,13 @@ const ROWS: &[Row] = &[
     Row { page: 4, title: "Since the PC started", desc: "", ctl: Ctl::Info(1) },
     Row { page: 4, title: "Today", desc: "", ctl: Ctl::Info(2) },
     Row { page: 4, title: "This month", desc: "", ctl: Ctl::Info(3) },
+    // Speed test results: the title comes from the result too (empty title = info_title()).
+    Row { page: 5, title: "", desc: "", ctl: Ctl::Info(4) },
+    Row { page: 5, title: "", desc: "", ctl: Ctl::Info(5) },
+    Row { page: 5, title: "", desc: "", ctl: Ctl::Info(6) },
+    Row { page: 5, title: "", desc: "", ctl: Ctl::Info(7) },
+    Row { page: 5, title: "", desc: "", ctl: Ctl::Info(8) },
+    Row { page: 5, title: "", desc: "", ctl: Ctl::Info(9) },
 ];
 
 struct SliderDef {
@@ -195,7 +203,14 @@ fn track(j: usize) -> (f32, f32, f32) {
     (x + w - 22.0 - 180.0, y + h / 2.0, 180.0)
 }
 fn page_rows(page: usize) -> impl Iterator<Item = (usize, &'static Row)> {
-    ROWS.iter().filter(move |r| r.page == page).enumerate()
+    ROWS.iter().filter(move |r| r.page == page && shown(r)).enumerate()
+}
+/// Speed test cards past the first only show when there is a result for them.
+fn shown(r: &Row) -> bool {
+    match r.ctl {
+        Ctl::Info(i) if i >= 5 => speedtest::RESULTS.lock().unwrap().len() > i - 4,
+        _ => true,
+    }
 }
 
 // ---- Drawing ----
@@ -274,14 +289,33 @@ unsafe fn draw(g: &Gfx) {
             Ctl::Info(i) => info_text(i),
             _ => row.desc.to_string(),
         };
-        g.text(row.title, f.body, x + 18.0 * k, y + 13.0 * k, text_w, 22.0 * k, argb(TEXT, 1.0), 0);
+        let title = match row.ctl {
+            Ctl::Info(i) if row.title.is_empty() => info_title(i),
+            _ => row.title.to_string(),
+        };
+        g.text(&title, f.body, x + 18.0 * k, y + 13.0 * k, text_w, 22.0 * k, argb(TEXT, 1.0), 0);
         g.text(&desc, f.desc, x + 18.0 * k, y + 35.0 * k, text_w, 20.0 * k, argb(MUTED, 1.0), 0);
         draw_control(g, j, row.ctl);
     }
 }
 
+fn info_title(i: usize) -> String {
+    let results = speedtest::RESULTS.lock().unwrap();
+    match results.get(i.saturating_sub(4)) {
+        Some(e) => speedtest::entry_title(e),
+        None => "No speed tests yet".into(),
+    }
+}
+
 fn info_text(i: usize) -> String {
     use usage::{line, SINCE_START_DOWN, SINCE_START_UP, USAGE};
+    if i >= 4 {
+        let results = speedtest::RESULTS.lock().unwrap();
+        return match results.get(i - 4) {
+            Some(e) => speedtest::entry_line(e),
+            None => "Click the gauge at the bottom right of the island".into(),
+        };
+    }
     match i {
         1 => line(SINCE_START_DOWN.load(Relaxed), SINCE_START_UP.load(Relaxed)),
         2 => {

@@ -6,6 +6,7 @@
 
 mod lan;
 mod settings;
+mod speedtest;
 mod usage;
 
 use std::collections::VecDeque;
@@ -88,6 +89,7 @@ const WM_APP_UPDATE: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 const WM_APP_TRAFFIC: u32 = WM_APP + 3;
 const WM_APP_ALERT: u32 = WM_APP + 4;
+const WM_APP_SPEED: u32 = WM_APP + 5; // speed test: redraw
 const TIMER_WATCH: usize = 1;
 const TIMER_ANIM: usize = 2;
 const TIMER_HOVER: usize = 3;
@@ -179,6 +181,18 @@ static HOVER: AtomicBool = AtomicBool::new(false);
 static PINNED: AtomicBool = AtomicBool::new(false); // double-click keeps the island open
 static SKIP_UP: AtomicBool = AtomicBool::new(false); // ignore the mouse release that ends a double-click
 static OUTSIDE_MS: AtomicU32 = AtomicU32::new(0);
+static MOUSE: Mutex<(f32, f32)> = Mutex::new((-1.0, -1.0)); // pointer in the widget (client px); -1 when away
+static SPEED_ICON: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // where the gauge icon was drawn: x, y, w, h
+static SPEED_BUTTON: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // Start / Stop / Cancel
+static SPEED_CLOSE: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // Cancel next to Start (before a test)
+static HOT: AtomicU32 = AtomicU32::new(0); // which of those the pointer is on (to redraw on change)
+
+fn inside(r: [f32; 4], p: (f32, f32)) -> bool {
+    p.0 >= r[0] && p.0 < r[0] + r[2] && p.1 >= r[1] && p.1 < r[1] + r[3]
+}
+fn mouse_over(r: [f32; 4]) -> bool {
+    inside(r, *MOUSE.lock().unwrap())
+}
 static ANIM: AtomicU32 = AtomicU32::new(0); // f32 bits, 0 = pill, 1 = island
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static SETTINGS_HWND: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
@@ -626,7 +640,7 @@ fn dns_loop() {
                 }
                 unsafe { PostMessageW(MAIN_HWND.load(Relaxed) as HWND, WM_APP_UPDATE, 0, 0) };
             }
-        } else if ping_ok {
+        } else if ping_ok && !speedtest::busy_within(5) {
             // Only counts while the ping works; otherwise it's just "offline".
             fails += 1;
             if fails >= DNS_DOWN_AFTER && !DNS_DOWN.swap(true, Relaxed) {
@@ -696,7 +710,7 @@ fn ping_loop() {
         // Internet down / back.
         if ms < 0 {
             fails += 1;
-            if fails == OFFLINE_AFTER && cfg.alert_offline {
+            if fails >= OFFLINE_AFTER && !offline_alerted && cfg.alert_offline && !speedtest::busy_within(5) {
                 let text = match router_ms {
                     r if r >= 0 => "Your router answers, so it's the internet provider or VPN.".to_string(),
                     -1 => "Your router isn't answering either. Check the Wi-Fi or router.".to_string(),
@@ -714,7 +728,7 @@ fn ping_loop() {
         }
         // Slow for a while (once, until it has been fine for a while again).
         if let Some(avg) = recent_avg(SLOW_FOR_S) {
-            if avg > cfg.warn_ms as i32 && !slow_alerted && fails == 0 {
+            if avg > cfg.warn_ms as i32 && !slow_alerted && fails == 0 && !speedtest::busy_within(SLOW_FOR_S + 5) {
                 slow_alerted = true;
                 if cfg.alert_slow {
                     let text = format!("Ping averaged {avg} ms for {SLOW_FOR_S} seconds (limit {} ms).", cfg.warn_ms);
@@ -948,6 +962,19 @@ impl Gfx {
         GdipDeleteBrush(b);
     }
 
+    /// An arc with round ends. Angles in degrees, clockwise from 3 o'clock.
+    unsafe fn arc(&self, cx: f32, cy: f32, r: f32, start: f32, sweep: f32, color: u32, width: f32) {
+        if sweep.abs() < 0.5 {
+            return;
+        }
+        let mut pen = null_mut();
+        GdipCreatePen1(color, width, 2, &mut pen);
+        GdipSetPenStartCap(pen, 2 /* round */);
+        GdipSetPenEndCap(pen, 2);
+        GdipDrawArc(self.0, pen, cx - r, cy - r, r * 2.0, r * 2.0, start, sweep);
+        GdipDeletePen(pen);
+    }
+
     /// Connected strokes with round ends and corners (for drawn icons).
     unsafe fn stroke(&self, pts: &[(f32, f32)], color: u32, width: f32) {
         let mut pen = null_mut();
@@ -989,9 +1016,152 @@ unsafe fn draw(g: &Gfx, w: f32, h: f32, e: f32) {
         draw_pill(g, w, h, &st, 1.0 - e * 2.0);
     } else if m >= 0.5 {
         draw_alert(g, w, (e * 2.0 - 1.0) * (m * 2.0 - 1.0));
+    } else if speedtest::screen() {
+        draw_speed(g, w, (e * 2.0 - 1.0) * (1.0 - m * 2.0));
     } else {
         draw_island(g, w, &st, (e * 2.0 - 1.0) * (1.0 - m * 2.0));
     }
+}
+
+/// A speed gauge: a 240° arc filled up to the value (log scale, 0 to 1000 Mbps),
+/// the number in the middle, and a label and the ping under load below it.
+unsafe fn draw_gauge(g: &Gfx, cx: f32, cy: f32, r: f32, bps: Option<f64>, color: u32, label: &str, sub: &str, a: f32) {
+    let k = scale();
+    let res = RES.get().unwrap();
+    let (start, sweep) = (150.0, 240.0);
+    g.arc(cx, cy, r, start, sweep, argb(0xFFFFFF, 0.08 * a), 5.0 * k);
+    if let Some(v) = bps {
+        let frac = ((1.0 + v / 1e6).log10() / 1001f64.log10()).clamp(0.0, 1.0) as f32;
+        g.arc(cx, cy, r, start, sweep * frac, argb(color, a), 5.0 * k);
+    }
+    let num = bps.map_or("\u{2013}".to_string(), speedtest::mbps);
+    let ink = if bps.is_some() { TEXT } else { MUTED };
+    g.text(&num, res.big, cx - r, cy - 18.0 * k, r * 2.0, 22.0 * k, argb(ink, a), 1);
+    g.text("Mbps", res.small, cx - r, cy + 1.0 * k, r * 2.0, 12.0 * k, argb(MUTED, a), 1);
+    let lw = r * 2.0 + 30.0 * k;
+    let label_ink = if bps.is_some() { color } else { MUTED };
+    g.text(label, res.small_bold, cx - lw / 2.0, cy + r * 0.5 + 6.0 * k, lw, 14.0 * k, argb(label_ink, a), 1);
+    g.text(sub, res.small, cx - lw / 2.0, cy + r * 0.5 + 20.0 * k, lw, 13.0 * k, argb(MUTED, a), 1);
+}
+
+/// The island's speed test screen: before (Start), during (Stop) and after (Cancel).
+unsafe fn draw_speed(g: &Gfx, w: f32, a: f32) {
+    use speedtest::Phase;
+    let Some(l) = speedtest::LIVE.lock().unwrap().clone() else { return };
+    let k = scale();
+    let res = RES.get().unwrap();
+    let pad = 14.0 * k;
+    let inner = w - pad * 2.0;
+
+    // Header: title (and the VPN it goes through) on the left, test server on the right.
+    let (hy, hh) = (11.0 * k, 17.0 * k);
+    let title_w = g.text_width("Speed test", res.small_bold) + 4.0 * k;
+    g.text("Speed test", res.small_bold, pad, hy, title_w, hh, argb(TEXT, a), 0);
+    let server = match (l.phase, l.server.is_empty()) {
+        (_, false) => format!("server  {}", l.server),
+        (Phase::Ready, true) => "Cloudflare".to_string(),
+        (Phase::Ping, true) => "finding server\u{2026}".to_string(),
+        _ => "server  ?".to_string(),
+    };
+    let server_w = (g.text_width(&server, res.small) + 4.0 * k).min(inner / 2.0);
+    g.text(&server, res.small, w - pad - server_w, hy, server_w, hh, argb(MUTED, a), 2);
+    if !l.vpn.is_empty() {
+        let x = pad + title_w + 4.0 * k;
+        let via = format!("via {}", l.vpn);
+        g.text(&via, res.small, x, hy, (w - pad - server_w - 8.0 * k - x).max(0.0), hh, argb(VPN_ON, a), 0);
+    }
+
+    // Two gauges: download and upload, each with its ping under load below.
+    let (r, cy) = (27.0 * k, 66.0 * k);
+    let ping = |ms: Option<f64>, active: bool| match ms {
+        Some(ms) => format!("loaded ping {ms:.0} ms"),
+        None if active => "loaded ping \u{2026}".to_string(),
+        None => String::new(),
+    };
+    let down = if l.phase == Phase::Download { Some(l.now_bps) } else { l.down };
+    let up = if l.phase == Phase::Upload { Some(l.now_bps) } else { l.up };
+    let down_sub = ping(l.load_down_ms, l.phase == Phase::Download);
+    let up_sub = ping(l.load_up_ms, l.phase == Phase::Upload);
+    draw_gauge(g, pad + inner * 0.25 + 4.0 * k, cy, r, down, VPN_INFO_BLUE, "\u{2193}  Download", &down_sub, a);
+    draw_gauge(g, pad + inner * 0.75 - 4.0 * k, cy, r, up, UPLOAD_PURPLE, "\u{2191}  Upload", &up_sub, a);
+
+    // Idle ping, jitter and packet loss: labels grey, values white, centred.
+    let dash = || "\u{2013}".to_string();
+    let loss = l.loss();
+    let loss_color = match loss {
+        Some(p) if p >= 5.0 => BAD,
+        Some(p) if p > 0.0 => SLOW,
+        _ => TEXT,
+    };
+    let items = [
+        ("ping", l.idle_ms.map_or_else(dash, |v| format!("{v:.0} ms")), TEXT),
+        ("jitter", l.jitter_ms.map_or_else(dash, |v| format!("{v:.0} ms")), TEXT),
+        ("loss", loss.map_or_else(dash, speedtest::loss_text), loss_color),
+    ];
+    let (gap, sep_gap) = (4.0 * k, 9.0 * k);
+    let sep_w = g.text_width("\u{00B7}", res.small);
+    let sizes: Vec<(f32, f32)> = items.iter().map(|(lb, v, _)| (g.text_width(lb, res.small), g.text_width(v, res.small))).collect();
+    let total: f32 = sizes.iter().map(|(lw, vw)| lw + gap + vw).sum::<f32>() + 2.0 * (sep_w + 2.0 * sep_gap);
+    let (sy, sh) = (118.0 * k, 14.0 * k);
+    let mut x = (w - total) / 2.0;
+    for (n, ((lb, v, color), (lw, vw))) in items.iter().zip(&sizes).enumerate() {
+        if n > 0 {
+            x += sep_gap;
+            g.text("\u{00B7}", res.small, x, sy, sep_w + 2.0 * k, sh, argb(MUTED, a), 0);
+            x += sep_w + sep_gap;
+        }
+        g.text(lb, res.small, x, sy, lw + 2.0 * k, sh, argb(MUTED, a), 0);
+        x += lw + gap;
+        g.text(v, res.small, x, sy, vw + 2.0 * k, sh, argb(*color, a), 0);
+        x += vw;
+    }
+    // Footer: what's happening on the left, the buttons on the right.
+    let foot_y = 138.0 * k;
+    let bh = 18.0 * k;
+    let button = |label: &str, right: f32, primary: bool| -> [f32; 4] {
+        let bw = g.text_width(label, res.small_bold) + 20.0 * k;
+        let b = [right - bw, foot_y - 2.0 * k, bw, bh];
+        let (fill, alpha) = match (primary, mouse_over(b)) {
+            (true, hot) => (PIN_EDGE, if hot { 0.45 } else { 0.30 }),
+            (false, hot) => (0xFFFFFF, if hot { 0.20 } else { 0.10 }),
+        };
+        g.fill_round(b[0], b[1], bw, bh, bh / 2.0, argb(fill, alpha * a));
+        g.text(label, res.small_bold, b[0], b[1], bw, bh, argb(TEXT, a), 1);
+        b
+    };
+    let (main_label, primary) = match l.phase {
+        Phase::Ready => ("Start", true),
+        _ if speedtest::running() => ("Stop", false),
+        _ => ("Cancel", false),
+    };
+    let b = button(main_label, w - pad, primary);
+    *SPEED_BUTTON.lock().unwrap() = b;
+    let mut left_edge = b[0];
+    let close = if l.phase == Phase::Ready { button("Cancel", b[0] - 6.0 * k, false) } else { [0.0; 4] };
+    if close[2] > 0.0 {
+        left_edge = close[0];
+    }
+    *SPEED_CLOSE.lock().unwrap() = close;
+    let secs_left = (speedtest::PHASE_S - l.phase_start.elapsed().as_secs_f64()).max(0.0).ceil();
+    let (status, color) = match l.phase {
+        Phase::Ready => ("Takes about 20 s".to_string(), MUTED),
+        Phase::Ping => ("Measuring ping\u{2026}".to_string(), MUTED),
+        Phase::Download => (format!("Testing download \u{00B7} {secs_left} s"), MUTED),
+        Phase::Upload => (format!("Testing upload \u{00B7} {secs_left} s"), MUTED),
+        Phase::Done => ("Done \u{00B7} saved".to_string(), GOOD),
+        Phase::Stopped => ("Stopped \u{00B7} not saved".to_string(), MUTED),
+        Phase::Failed => (l.error.clone(), BAD),
+    };
+    g.text(&status, res.small, pad, foot_y, (left_edge - 8.0 * k - pad).max(0.0), 14.0 * k, argb(color, a), 0);
+}
+/// The small gauge icon in the island's footer that starts a speed test.
+unsafe fn draw_gauge_icon(g: &Gfx, cx: f32, cy: f32, color: u32) {
+    let k = scale();
+    let r = 6.0 * k;
+    g.arc(cx, cy, r, 180.0, 180.0, color, 1.5 * k);
+    let (s, c) = (-50f32).to_radians().sin_cos();
+    g.stroke(&[(cx, cy), (cx + c * r * 0.8, cy + s * r * 0.8)], color, 1.5 * k);
+    g.fill_round(cx - 1.4 * k, cy - 1.4 * k, 2.8 * k, 2.8 * k, 1.4 * k, color);
 }
 
 /// The alert card: coloured badge, title, and up to two lines of text.
@@ -1290,12 +1460,23 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     g.text(&footer, res.small, pad, foot_y, left_w, 14.0 * k, argb(MUTED, a), 0);
     let (up, down) = (speed(UP_BPS.load(Relaxed)), speed(DOWN_BPS.load(Relaxed)));
     let right_x = pad + left_w + 6.0 * k;
+    let icon_w = 16.0 * k;
+    let right_end = w - pad - icon_w - 6.0 * k;
     // "up 3 KB · down 2 KB", or the shorter arrow form when the numbers get long.
     let mut right = format!("up {up} \u{00B7} down {down}");
-    if g.text_width(&right, res.small) > w - pad - right_x {
+    if g.text_width(&right, res.small) > right_end - right_x {
         right = format!("\u{2191} {up} \u{00B7} \u{2193} {down}");
     }
-    g.text(&right, res.small, right_x, foot_y, w - pad - right_x, 14.0 * k, argb(MUTED, a), 2);
+    g.text(&right, res.small, right_x, foot_y, (right_end - right_x).max(0.0), 14.0 * k, argb(MUTED, a), 2);
+
+    // Speed test: a small gauge icon at the right end (a bit bigger area to click).
+    let icon = [w - pad - icon_w - 3.0 * k, foot_y - 4.0 * k, icon_w + 6.0 * k, 22.0 * k];
+    *SPEED_ICON.lock().unwrap() = icon;
+    let hot = mouse_over(icon);
+    if hot {
+        g.fill_round(icon[0], icon[1] + 1.0 * k, icon[2], icon[3] - 2.0 * k, 7.0 * k, argb(0xFFFFFF, 0.10 * a));
+    }
+    draw_gauge_icon(g, icon[0] + icon[2] / 2.0, foot_y + 10.0 * k, argb(if hot { TEXT } else { MUTED }, a));
 }
 
 /// Draws the widget into a per-pixel-alpha bitmap and puts it on screen,
@@ -1377,7 +1558,7 @@ unsafe fn render_if_changed(hwnd: HWND) {
 
 unsafe fn anim_step(hwnd: HWND) {
     let alert = alert_on();
-    let target = if HOVER.load(Relaxed) || alert || PINNED.load(Relaxed) { 1.0 } else { 0.0 };
+    let target = if HOVER.load(Relaxed) || alert || PINNED.load(Relaxed) || speedtest::screen() { 1.0 } else { 0.0 };
     let m_target = if alert { 1.0 } else { 0.0 };
     let t = f32::from_bits(ANIM.load(Relaxed));
     let m = f32::from_bits(MODE.load(Relaxed));
@@ -1422,6 +1603,29 @@ unsafe fn dismiss_alert(hwnd: HWND) {
     SetTimer(hwnd, TIMER_ANIM, 15, None);
 }
 
+/// Redraws when the pointer moved onto or off the gauge icon or the speed test button.
+unsafe fn redraw_if_hot_changed(hwnd: HWND) {
+    let open = f32::from_bits(ANIM.load(Relaxed)) >= 0.99;
+    let hot = if !open {
+        0
+    } else if speedtest::screen() {
+        if mouse_over(*SPEED_BUTTON.lock().unwrap()) {
+            2
+        } else if mouse_over(*SPEED_CLOSE.lock().unwrap()) {
+            3
+        } else {
+            0
+        }
+    } else if mouse_over(*SPEED_ICON.lock().unwrap()) {
+        1
+    } else {
+        0
+    };
+    if HOT.swap(hot, Relaxed) != hot {
+        render(hwnd);
+    }
+}
+
 // Close the island once the cursor has been outside its box for a moment.
 // (Checks the whole box, so the see-through rounded corners don't count as "left".)
 unsafe fn hover_check(hwnd: HWND) {
@@ -1432,6 +1636,11 @@ unsafe fn hover_check(hwnd: HWND) {
     let inside = pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom;
     if inside {
         OUTSIDE_MS.store(0, Relaxed);
+    } else {
+        *MOUSE.lock().unwrap() = (-1.0, -1.0);
+        redraw_if_hot_changed(hwnd);
+    }
+    if inside {
     } else if OUTSIDE_MS.fetch_add(50, Relaxed) + 50 >= CLOSE_DELAY_MS {
         HOVER.store(false, Relaxed);
         KillTimer(hwnd, TIMER_HOVER);
@@ -1587,8 +1796,14 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 render_if_changed(hwnd); // only when the speeds are on screen, and changed
             }
         }
+        WM_APP_SPEED => {
+            SetTimer(hwnd, TIMER_ANIM, 15, None); // opens / closes the island if the screen changed
+            render(hwnd);
+        }
         WM_MOUSEMOVE => {
             OUTSIDE_MS.store(0, Relaxed);
+            *MOUSE.lock().unwrap() = ((lp & 0xFFFF) as i16 as f32, ((lp >> 16) & 0xFFFF) as i16 as f32);
+            redraw_if_hot_changed(hwnd);
             if !HOVER.swap(true, Relaxed) {
                 SetTimer(hwnd, TIMER_HOVER, 50, None);
                 SetTimer(hwnd, TIMER_ANIM, 15, None);
@@ -1607,6 +1822,21 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             // A click on an alert card just closes it.
             if alert_on() {
                 dismiss_alert(hwnd);
+                return 0;
+            }
+            // Speed test: the gauge icon starts one; on its screen the button cancels / goes back.
+            let open = f32::from_bits(ANIM.load(Relaxed)) >= 0.99;
+            let p = ((lp & 0xFFFF) as i16 as f32, ((lp >> 16) & 0xFFFF) as i16 as f32);
+            if open && speedtest::screen() {
+                if inside(*SPEED_BUTTON.lock().unwrap(), p) {
+                    speedtest::press();
+                } else if inside(*SPEED_CLOSE.lock().unwrap(), p) {
+                    speedtest::close();
+                }
+                return 0;
+            }
+            if open && inside(*SPEED_ICON.lock().unwrap(), p) {
+                speedtest::open();
                 return 0;
             }
             // A click on the island's graph switches ping + traffic / ping / traffic.
@@ -1631,7 +1861,7 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             // switched the graph if it landed there, so switch that back.
             let k = scale();
             let cy = ((lp >> 16) & 0xFFFF) as i16 as f32;
-            if f32::from_bits(ANIM.load(Relaxed)) >= 0.99 && !alert_on() && cy >= 94.0 * k && cy <= 134.0 * k {
+            if f32::from_bits(ANIM.load(Relaxed)) >= 0.99 && !alert_on() && !speedtest::screen() && cy >= 94.0 * k && cy <= 134.0 * k {
                 let mut cfg = CONFIG.lock().unwrap().clone();
                 cfg.graph_view = (cfg.graph_view + 2) % 3;
                 apply_config(cfg);
@@ -1722,6 +1952,7 @@ fn main() {
         std::thread::spawn(ping_loop);
         std::thread::spawn(location_loop);
         usage::load();
+    speedtest::load();
         std::thread::spawn(traffic_loop);
         std::thread::spawn(dns_loop);
 

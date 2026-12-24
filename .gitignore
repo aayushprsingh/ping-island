@@ -1,3 +1,4 @@
 /target/
 *.ini
 
+/pingwidget-speed.txt
