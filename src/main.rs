@@ -860,8 +860,8 @@ unsafe fn init_gdiplus() {
     let _ = RES.set(Res {
         pill: font(semibold, 12.5),
         big: font(semibold, 19.0),
-        small: font(regular, 10.0),
-        small_bold: font(semibold, 10.0),
+        small: font(semibold, 11.0), // one step bolder than regular
+        small_bold: font(semibold, 11.0),
         pill_small: font(semibold, 11.5),
         alert_title: font(semibold, 14.0),
         alert_body: font(regular, 12.0),
@@ -1103,14 +1103,14 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     g.text(&st.short, res.big, pad + 13.0 * k, row_y, inner, row_h, argb(TEXT, a), 0);
     g.text(st.word, res.small_bold, pad, row_y, inner, row_h, argb(st.color, a), 2);
     // Which server the ping goes to, small and grey right after the number.
-    let host_x = pad + 13.0 * k + g.text_width(&st.short, res.big) + 4.0 * k;
-    let mut word_w = g.text_width(st.word, res.small_bold) + 10.0 * k;
+    let host_x = pad + 13.0 * k + g.text_width(&st.short, res.big) + 2.0 * k;
+    let mut word_w = g.text_width(st.word, res.small_bold) + 4.0 * k;
     if let Some(j) = jitter_ms(cfg.graph_min.max(1) as u64 * 60) {
         // How much the ping jumps around (average change between pings).
         let jt = format!("jitter {j} ms");
-        let jw = g.text_width(&jt, res.small) + 4.0 * k;
+        let jw = g.text_width(&jt, res.small) + 2.0 * k;
         g.text(&jt, res.small, w - pad - word_w - jw, row_y + 3.0 * k, jw, row_h, argb(MUTED, a), 2);
-        word_w += jw + 6.0 * k;
+        word_w += jw + 4.0 * k;
     }
     let host_w = (w - pad - word_w - host_x).max(0.0);
     let host_text = format!("to {}", cfg.host);
@@ -1275,13 +1275,13 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     if !history.is_empty() {
         let loss = (history.len() - ok.len()) * 100 / history.len();
         let avg = if ok.is_empty() { "-".into() } else { format!("{} ms", ok.iter().sum::<i32>() / ok.len() as i32) };
-        footer = format!("avg {avg}  \u{00B7}  loss {loss}%");
+        footer = format!("avg {avg} \u{00B7} loss {loss}%");
     }
     let foot_y = 138.0 * k;
     let left_w = g.text_width(&footer, res.small) + 4.0 * k;
     g.text(&footer, res.small, pad, foot_y, left_w, 14.0 * k, argb(MUTED, a), 0);
-    let right = format!("up {}  \u{00B7}  down {}", speed(UP_BPS.load(Relaxed)), speed(DOWN_BPS.load(Relaxed)));
-    let right_x = pad + left_w + 12.0 * k;
+    let right = format!("up {} \u{00B7} down {}", speed(UP_BPS.load(Relaxed)), speed(DOWN_BPS.load(Relaxed)));
+    let right_x = pad + left_w + 6.0 * k;
     g.text(&right, res.small, right_x, foot_y, w - pad - right_x, 14.0 * k, argb(MUTED, a), 2);
 }
 
