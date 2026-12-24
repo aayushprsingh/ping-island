@@ -45,7 +45,7 @@ struct Page {
 
 const PAGES: &[Page] = &[
     Page { name: "Ping", icon: 0xE701, color: GOOD, subtitle: "What to ping and when it counts as slow" },
-    Page { name: "Bar", icon: 0xE7C4, color: 0xB48CFF, subtitle: "The small bar, and where it sits" },
+    Page { name: "Bar", icon: 0xE7C4, color: 0xB48CFF, subtitle: "The small bar, where it sits and when it starts" },
     Page { name: "VPN", icon: 0xE72E, color: 0x6FA8FF, subtitle: "How the VPN is found" },
     Page { name: "Alerts", icon: 0xEA8F, color: SLOW, subtitle: "Pop up from the bar when something goes wrong" },
     Page { name: "Data", icon: 0xE896, color: 0x6FA8FF, subtitle: "Data used over Wi-Fi and Ethernet" },
@@ -80,6 +80,7 @@ const ROWS: &[Row] = &[
     Row { page: 0, title: "Graph shows", desc: "How far back the graph goes", ctl: Ctl::Slider(2) },
     Row { page: 1, title: "Position", desc: "Where the bar sits on the screen", ctl: Ctl::Choice(0) },
     Row { page: 1, title: "Upload and download", desc: "Show the speeds in the bar", ctl: Ctl::Toggle(0) },
+    Row { page: 1, title: "Start with Windows", desc: "Opens when you sign in", ctl: Ctl::Toggle(6) },
     Row { page: 3, title: "VPN dropped", desc: "Drops, and reconnects", ctl: Ctl::Toggle(1) },
     Row { page: 3, title: "Internet down", desc: "Offline, and back online", ctl: Ctl::Toggle(2) },
     Row { page: 3, title: "Websites not loading", desc: "DNS fails, and works again", ctl: Ctl::Toggle(5) },
@@ -141,14 +142,14 @@ struct State {
     hover: Option<usize>, // hovered tab
     drag: Option<usize>,  // slider being dragged
     value: [u32; 4],
-    toggles: [bool; 6],
+    toggles: [bool; 7],
     edits: [HWND; 4],
     choice: [u32; CHOICES],
 }
 
 thread_local! {
     static ST: RefCell<State> = const {
-        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2, 8], toggles: [false; 6], edits: [null_mut(); 4], choice: [0; CHOICES] })
+        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2, 8], toggles: [false; 7], edits: [null_mut(); 4], choice: [0; CHOICES] })
     };
 }
 
@@ -635,6 +636,9 @@ unsafe fn apply(hwnd: HWND) {
     cfg.alert_slow = toggles[3];
     cfg.alert_windows = toggles[4];
     cfg.alert_dns = toggles[5];
+    if toggles[6] != autostart_on() {
+        set_autostart(toggles[6]); // kept in Windows' startup list, not in the ini
+    }
     cfg.position = choice[0];
     cfg.accent = choice[1];
     cfg.theme = choice[2];
@@ -842,7 +846,7 @@ pub unsafe fn open() {
         s.hover = None;
         s.drag = None;
         s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min), snap(3, cfg.see_through)];
-        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns];
+        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on()];
         s.choice = [cfg.position, cfg.accent, cfg.theme];
     });
 

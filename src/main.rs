@@ -321,6 +321,47 @@ fn want_light() -> bool {
     }
 }
 
+// ---- Start with Windows: an entry in the user's Run key (no admin needed) ----
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_NAME: &str = "PingWidget";
+
+/// The command in the Run key, if there is one.
+fn autostart_entry() -> Option<String> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let mut buf = [0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    let ok = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, wide(RUN_KEY).as_ptr(), wide(RUN_NAME).as_ptr(), RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr() as *mut c_void, &mut size)
+    };
+    (ok == 0).then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]))
+}
+
+fn autostart_on() -> bool {
+    autostart_entry().is_some()
+}
+
+/// Adds or removes the Run entry. It points at this exe, quoted.
+fn set_autostart(on: bool) {
+    use windows_sys::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
+    unsafe {
+        if on {
+            let Ok(exe) = std::env::current_exe() else { return };
+            let cmd = wide(&format!("\"{}\"", exe.display()));
+            RegSetKeyValueW(HKEY_CURRENT_USER, wide(RUN_KEY).as_ptr(), wide(RUN_NAME).as_ptr(), REG_SZ, cmd.as_ptr() as *const c_void, (cmd.len() * 2) as u32);
+        } else {
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(RUN_KEY).as_ptr(), wide(RUN_NAME).as_ptr());
+        }
+    }
+}
+
+/// The exe was moved since the entry was made: point the entry at where it is now.
+fn autostart_follow_exe() {
+    let (Some(entry), Ok(exe)) = (autostart_entry(), std::env::current_exe()) else { return };
+    if entry.trim_matches('"') != exe.display().to_string() {
+        set_autostart(true);
+    }
+}
+
 /// Picks light or dark again; redraws everything if it changed.
 fn refresh_theme() {
     let light = want_light();
@@ -2119,6 +2160,7 @@ fn main() {
         SetProcessDPIAware();
         load_config();
         LIGHT.store(want_light(), Relaxed);
+        autostart_follow_exe();
 
         let screen = GetDC(null_mut());
         DPI.store(GetDeviceCaps(screen, LOGPIXELSY as _), Relaxed);
