@@ -89,6 +89,7 @@ const ROWS: &[Row] = &[
     Row { page: 4, title: "Since the PC started", desc: "", ctl: Ctl::Info(1) },
     Row { page: 4, title: "Today", desc: "", ctl: Ctl::Info(2) },
     Row { page: 4, title: "This month", desc: "", ctl: Ctl::Info(3) },
+    Row { page: 4, title: "Apps online now (open connections)", desc: "", ctl: Ctl::Info(15) },
     // Speed test results: the title comes from the result too (empty title = info_title()).
     Row { page: 5, title: "", desc: "", ctl: Ctl::Info(4) },
     Row { page: 5, title: "", desc: "", ctl: Ctl::Info(5) },
@@ -330,6 +331,7 @@ fn info_text(i: usize) -> String {
     use usage::{line, SINCE_START_DOWN, SINCE_START_UP, USAGE};
     match i {
         10 => return outage::summary().1,
+        15 => return apps::summary(),
         11..=14 => return outage_at(i - 11).map(|e| e.detail).unwrap_or_default(),
         _ => {}
     }
@@ -663,6 +665,11 @@ pub unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     0
+}
+
+/// The settings window is open.
+pub fn is_open() -> bool {
+    !SETTINGS_HWND.load(Relaxed).is_null()
 }
 
 pub unsafe fn open() {

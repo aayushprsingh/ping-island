@@ -4,6 +4,7 @@
 // Settings live in the tray icon (the taskbar's hidden icons).
 #![windows_subsystem = "windows"]
 
+mod apps;
 mod lan;
 mod outage;
 mod settings;
@@ -270,7 +271,7 @@ fn load_config() {
                 "router" => cfg.router = v.into(),
                 "dns_name" if !v.is_empty() => cfg.dns_name = v.into(),
                 "alert_dns" => cfg.alert_dns = v == "1",
-                "graph_view" => cfg.graph_view = v.parse().unwrap_or(0).min(2),
+                "graph_view" => cfg.graph_view = v.parse().unwrap_or(0).min(3),
                 _ => {}
             }
         }
@@ -1178,6 +1179,35 @@ unsafe fn draw_speed(g: &Gfx, w: f32, a: f32) {
     };
     g.text(&status, res.small, pad, foot_y, (left_edge - 8.0 * k - pad).max(0.0), 14.0 * k, argb(color, a), 0);
 }
+/// The graph area's apps view: the apps with the most internet connections open.
+unsafe fn draw_apps(g: &Gfx, x: f32, y: f32, w: f32, a: f32) {
+    let k = scale();
+    let res = RES.get().unwrap();
+    let row_h = 12.0 * k;
+    let top = apps::TOP.lock().unwrap().clone();
+    let list = match top {
+        None => {
+            g.text("Looking for apps online\u{2026}", res.small, x, y, w, row_h, argb(MUTED, 0.75 * a), 0);
+            return;
+        }
+        Some(l) if l.is_empty() => {
+            g.text("No app is online right now", res.small, x, y, w, row_h, argb(MUTED, 0.75 * a), 0);
+            return;
+        }
+        Some(l) => l,
+    };
+    let most = list.iter().map(|a| a.conns).max().unwrap_or(1).max(1) as f32;
+    for (i, app) in list.iter().enumerate() {
+        let ry = y + i as f32 * (row_h + 0.5 * k);
+        let bar = (w * app.conns as f32 / most).max(row_h);
+        g.fill_round(x, ry + 0.5 * k, bar, row_h - 1.0 * k, 4.0 * k, argb(VPN_INFO_BLUE, 0.16 * a));
+        let rate = apps::conns_text(app.conns);
+        let rate_w = g.text_width(&rate, res.small) + 4.0 * k;
+        g.text(&app.name, res.small, x + 5.0 * k, ry, w - rate_w - 14.0 * k, row_h, argb(TEXT, a), 0);
+        g.text(&rate, res.small, x + w - rate_w - 4.0 * k, ry, rate_w, row_h, argb(MUTED, a), 2);
+    }
+}
+
 /// The small gauge icon in the island's footer that starts a speed test.
 unsafe fn draw_gauge_icon(g: &Gfx, cx: f32, cy: f32, color: u32) {
     let k = scale();
@@ -1388,21 +1418,29 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
             });
         }
     }
-    g.line(gx, gy + gh, gx + inner, gy + gh, argb(0xFFFFFF, 0.10 * a), k);
+    let apps_view = cfg.graph_view == 3;
+    if !apps_view {
+        g.line(gx, gy + gh, gx + inner, gy + gh, argb(0xFFFFFF, 0.10 * a), k);
+    }
     let top = history.iter().copied().max().unwrap_or(0).max(cfg.warn_ms as i32) as f32 * 1.15;
     let step = inner / (GRAPH_BUCKETS - 1) as f32;
     let (show_ping, show_traffic) = match cfg.graph_view {
         1 => (true, false),
         2 => (false, true),
+        3 => (false, false),
         _ => (true, true),
     };
 
     // Which view, top-left; traffic scale, top-right. Drawn first so the lines go over them.
-    let used = usage::SINCE_START_DOWN.load(Relaxed) + usage::SINCE_START_UP.load(Relaxed);
-    let used_text = format!("Since PC start  {}", usage::size(used));
-    g.text(&used_text, res.small, gx, gy - 4.0 * k, inner / 2.0 + 10.0 * k, 12.0 * k, argb(MUTED, 0.75 * a), 0);
-    if !show_traffic {
-        g.text("ping only", res.small, gx + inner / 2.0, gy - 4.0 * k, inner / 2.0, 12.0 * k, argb(MUTED, 0.55 * a), 2);
+    if apps_view {
+        draw_apps(g, gx, gy - 4.0 * k, inner, a);
+    } else {
+        let used = usage::SINCE_START_DOWN.load(Relaxed) + usage::SINCE_START_UP.load(Relaxed);
+        let used_text = format!("Since PC start  {}", usage::size(used));
+        g.text(&used_text, res.small, gx, gy - 4.0 * k, inner / 2.0 + 10.0 * k, 12.0 * k, argb(MUTED, 0.75 * a), 0);
+        if !show_traffic {
+            g.text("ping only", res.small, gx + inner / 2.0, gy - 4.0 * k, inner / 2.0, 12.0 * k, argb(MUTED, 0.55 * a), 2);
+        }
     }
 
     if show_traffic {
@@ -1863,12 +1901,12 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 speedtest::open();
                 return 0;
             }
-            // A click on the island's graph switches ping + traffic / ping / traffic.
+            // A click on the island's graph switches ping + traffic / ping / traffic / apps.
             let k = scale();
             let (cx, cy) = ((lp & 0xFFFF) as i16 as f32, ((lp >> 16) & 0xFFFF) as i16 as f32);
             if f32::from_bits(ANIM.load(Relaxed)) >= 0.99 && cy >= 94.0 * k && cy <= 134.0 * k && cx >= 0.0 {
                 let mut cfg = CONFIG.lock().unwrap().clone();
-                cfg.graph_view = (cfg.graph_view + 1) % 3;
+                cfg.graph_view = (cfg.graph_view + 1) % 4;
                 apply_config(cfg);
                 render(hwnd);
                 return 0;
@@ -1888,7 +1926,7 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let cy = ((lp >> 16) & 0xFFFF) as i16 as f32;
             if f32::from_bits(ANIM.load(Relaxed)) >= 0.99 && !alert_on() && !speedtest::screen() && cy >= 94.0 * k && cy <= 134.0 * k {
                 let mut cfg = CONFIG.lock().unwrap().clone();
-                cfg.graph_view = (cfg.graph_view + 2) % 3;
+                cfg.graph_view = (cfg.graph_view + 3) % 4;
                 apply_config(cfg);
             }
             SKIP_UP.store(true, Relaxed);
@@ -1986,6 +2024,7 @@ fn main() {
     outage::load();
         std::thread::spawn(traffic_loop);
         std::thread::spawn(dns_loop);
+    std::thread::spawn(apps::apps_loop);
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
