@@ -53,6 +53,17 @@ const ISLAND_W: f32 = 264.0;
 const ISLAND_H: f32 = 162.0;
 const ISLAND_RADIUS: f32 = 20.0;
 const MARGIN: f32 = 6.0; // gap between widget and the taskbar / screen edge
+
+/// Where the bar can sit: (name in settings, side: -1 left / 0 centre / 1 right, at the top).
+/// It opens towards the middle of the screen from there.
+const POSITIONS: [(&str, i32, bool); 6] = [
+    ("Above the clock", 1, false),
+    ("Bottom left", -1, false),
+    ("Bottom centre", 0, false),
+    ("Top left", -1, true),
+    ("Top centre", 0, true),
+    ("Top right", 1, true),
+];
 const ANIM_MS: f32 = 180.0; // pill <-> island animation time
 const GRAPH_MAX_MIN: u32 = 30; // longest graph span the settings allow (minutes)
 const GRAPH_BUCKETS: usize = 90; // points drawn across the graph
@@ -119,11 +130,12 @@ struct Config {
     router: String,      // router to ping; empty = the Wi-Fi's gateway
     dns_name: String,    // name looked up to check DNS works
     alert_dns: bool,     // notify when DNS stops / starts working
-    graph_view: u32,     // island graph: 0 = ping + traffic, 1 = ping, 2 = traffic (click the graph to switch)
+    graph_view: u32,     // island graph: 0 = ping + traffic, 1 = ping, 2 = traffic, 3 = apps (click the graph to switch)
+    position: u32,       // where the bar sits: see POSITIONS
 }
 
 static CONFIG: Mutex<Config> =
-    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, graph_view: 0 });
+    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, graph_view: 0, position: 0 });
 static TRAFFIC: Mutex<VecDeque<(Instant, u64, u64)>> = Mutex::new(VecDeque::new()); // (when, up B/s, down B/s), every second
 static DNS_DOWN: AtomicBool = AtomicBool::new(false); // lookups failing while the ping works
 static PING_THREAD: OnceLock<std::thread::Thread> = OnceLock::new(); // woken early when settings change
@@ -272,6 +284,7 @@ fn load_config() {
                 "dns_name" if !v.is_empty() => cfg.dns_name = v.into(),
                 "alert_dns" => cfg.alert_dns = v == "1",
                 "graph_view" => cfg.graph_view = v.parse().unwrap_or(0).min(3),
+                "position" => cfg.position = v.parse().unwrap_or(0).min(POSITIONS.len() as u32 - 1),
                 _ => {}
             }
         }
@@ -300,10 +313,10 @@ fn apply_config(cfg: Config) {
 
 fn save_config(cfg: &Config) {
     let text = format!(
-        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\ngraph_view={}\n",
+        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\ngraph_view={}\nposition={}\n",
         cfg.host, cfg.interval_s, cfg.warn_ms, cfg.vpn_match, cfg.graph_min, cfg.bar_traffic as u8,
         cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_windows as u8, cfg.router,
-        cfg.dns_name, cfg.alert_dns as u8, cfg.graph_view
+        cfg.dns_name, cfg.alert_dns as u8, cfg.graph_view, cfg.position
     );
     let _ = std::fs::write(config_path(), text);
 }
@@ -1559,7 +1572,13 @@ unsafe fn render(hwnd: HWND) {
     let mut wa: RECT = zeroed();
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as *mut c_void, 0);
     let m = (MARGIN * k) as i32;
-    let pos = POINT { x: wa.right - m - wi, y: wa.bottom - m - hi };
+    let (_, side, top) = POSITIONS[(CONFIG.lock().unwrap().position as usize).min(POSITIONS.len() - 1)];
+    let x = match side {
+        -1 => wa.left + m,
+        0 => (wa.left + wa.right - wi) / 2,
+        _ => wa.right - m - wi,
+    };
+    let pos = POINT { x, y: if top { wa.top + m } else { wa.bottom - m - hi } };
     let screen = GetDC(null_mut());
     let mem = CreateCompatibleDC(screen);
     let mut bi: BITMAPINFO = zeroed();

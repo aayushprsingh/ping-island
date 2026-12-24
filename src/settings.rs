@@ -46,7 +46,7 @@ struct Page {
 
 const PAGES: &[Page] = &[
     Page { name: "Ping", icon: 0xE701, color: GOOD, subtitle: "What to ping and when it counts as slow" },
-    Page { name: "Bar", icon: 0xE7C4, color: 0xB48CFF, subtitle: "The small bar above the clock" },
+    Page { name: "Bar", icon: 0xE7C4, color: 0xB48CFF, subtitle: "The small bar, and where it sits" },
     Page { name: "VPN", icon: 0xE72E, color: 0x6FA8FF, subtitle: "How the VPN is found" },
     Page { name: "Alerts", icon: 0xEA8F, color: SLOW, subtitle: "Pop up from the bar when something goes wrong" },
     Page { name: "Data", icon: 0xE896, color: 0x6FA8FF, subtitle: "Data used over Wi-Fi and Ethernet" },
@@ -61,6 +61,7 @@ enum Ctl {
     Toggle(usize), // index into State::toggles
     Info(usize),   // read-only text from info_text(): 0 = VPN found now, 1-3 = data used, 4-9 = speed tests, 10-14 = outages
     Button(&'static str), // a push button with this label (see press())
+    Choice(usize),        // one of a few options, ‹ › to step through them: index into CHOICES / State::choice
 }
 
 struct Row {
@@ -77,6 +78,7 @@ const ROWS: &[Row] = &[
     Row { page: 0, title: "Check every", desc: "How often a ping is sent", ctl: Ctl::Slider(0) },
     Row { page: 0, title: "Slow above", desc: "Slower pings turn the dot amber", ctl: Ctl::Slider(1) },
     Row { page: 0, title: "Graph shows", desc: "How far back the graph goes", ctl: Ctl::Slider(2) },
+    Row { page: 1, title: "Position", desc: "Where the bar sits on the screen", ctl: Ctl::Choice(0) },
     Row { page: 1, title: "Upload and download", desc: "Show the speeds in the bar", ctl: Ctl::Toggle(0) },
     Row { page: 3, title: "VPN dropped", desc: "Drops, and reconnects", ctl: Ctl::Toggle(1) },
     Row { page: 3, title: "Internet down", desc: "Offline, and back online", ctl: Ctl::Toggle(2) },
@@ -119,6 +121,14 @@ const SLIDERS: [SliderDef; 3] = [
     SliderDef { min: 1, max: GRAPH_MAX_MIN, step: 1, unit: "min" },
 ];
 
+/// The options of each Choice control.
+fn choice_options(i: usize) -> Vec<&'static str> {
+    match i {
+        _ => POSITIONS.iter().map(|p| p.0).collect(),
+    }
+}
+const CHOICES: usize = 1;
+
 // ---- State (UI thread only) ----
 struct State {
     page: usize,
@@ -127,11 +137,12 @@ struct State {
     value: [u32; 3],
     toggles: [bool; 6],
     edits: [HWND; 4],
+    choice: [u32; CHOICES],
 }
 
 thread_local! {
     static ST: RefCell<State> = const {
-        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2], toggles: [false; 6], edits: [null_mut(); 4] })
+        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2], toggles: [false; 6], edits: [null_mut(); 4], choice: [0; CHOICES] })
     };
 }
 
@@ -416,6 +427,20 @@ unsafe fn draw_control(g: &Gfx, j: usize, ctl: Ctl) {
             }
         }
         Ctl::Info(_) => {}
+        Ctl::Choice(i) => {
+            let (x, y, w, h) = field_rect(j);
+            let (x, y, w, h) = (x * k, y * k, w * k, h * k);
+            let options = choice_options(i);
+            let v = ST.with(|s| s.borrow().choice[i]) as usize;
+            g.fill_round(x, y, w, h, 5.0 * k, argb(FIELD, 1.0));
+            g.stroke_round(x, y, w, h, 5.0 * k, argb(FIELD_EDGE, 1.0));
+            let arrow = 30.0 * k;
+            let (cy, s) = (y + h / 2.0, 4.0 * k);
+            let (lx, rx) = (x + arrow / 2.0 + 1.5 * k, x + w - arrow / 2.0 - 1.5 * k);
+            g.stroke(&[(lx + s / 2.0, cy - s), (lx - s / 2.0, cy), (lx + s / 2.0, cy + s)], argb(MUTED, 1.0), 1.6 * k);
+            g.stroke(&[(rx - s / 2.0, cy - s), (rx + s / 2.0, cy), (rx - s / 2.0, cy + s)], argb(MUTED, 1.0), 1.6 * k);
+            g.text(options.get(v).copied().unwrap_or("?"), f.body, x + arrow, y, w - arrow * 2.0, h, argb(TEXT, 1.0), 1);
+        }
         Ctl::Button(label) => {
             let (x, y, w, h) = button_rect(j);
             let (x, y, w, h) = (x * k, y * k, w * k, h * k);
@@ -485,7 +510,7 @@ unsafe fn edit_text(edit: HWND) -> String {
 
 /// Reads every control and applies the result.
 unsafe fn apply(hwnd: HWND) {
-    let (edits, value, toggles) = ST.with(|s| (s.borrow().edits, s.borrow().value, s.borrow().toggles));
+    let (edits, value, toggles, choice) = ST.with(|s| (s.borrow().edits, s.borrow().value, s.borrow().toggles, s.borrow().choice));
     let mut cfg = CONFIG.lock().unwrap().clone();
     let host = edit_text(edits[0]);
     if host.is_empty() {
@@ -510,6 +535,7 @@ unsafe fn apply(hwnd: HWND) {
     cfg.alert_slow = toggles[3];
     cfg.alert_windows = toggles[4];
     cfg.alert_dns = toggles[5];
+    cfg.position = choice[0];
     apply_config(cfg);
     InvalidateRect(hwnd, null(), 0);
 }
@@ -540,6 +566,17 @@ fn toggle_at(page: usize, x: f32, y: f32) -> Option<usize> {
         Ctl::Toggle(i) => {
             let (cx, cy, cw, ch) = card_rect(j);
             (x >= cx && x < cx + cw && y >= cy && y < cy + ch).then_some(i)
+        }
+        _ => None,
+    })
+}
+
+/// Which choice is under a point, and which way to step (-1 on its left part, else +1).
+fn choice_at(page: usize, x: f32, y: f32) -> Option<(usize, i32)> {
+    page_rows(page).find_map(|(j, r)| match r.ctl {
+        Ctl::Choice(i) => {
+            let (fx, fy, fw, fh) = field_rect(j);
+            (x >= fx && x < fx + fw && y >= fy && y < fy + fh).then_some((i, if x < fx + 40.0 { -1 } else { 1 }))
         }
         _ => None,
     })
@@ -598,6 +635,14 @@ pub unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 if let Some((_, Row { ctl: Ctl::Button(label), .. })) = page_rows(page).nth(j) {
                     press(label);
                 }
+            } else if let Some((i, step)) = choice_at(page, x, y) {
+                SetFocus(hwnd);
+                let n = choice_options(i).len() as i32;
+                ST.with(|s| {
+                    let mut s = s.borrow_mut();
+                    s.choice[i] = (s.choice[i] as i32 + step).rem_euclid(n) as u32;
+                });
+                apply(hwnd);
             } else if let Some(i) = toggle_at(page, x, y) {
                 SetFocus(hwnd);
                 ST.with(|s| {
@@ -689,6 +734,7 @@ pub unsafe fn open() {
         s.drag = None;
         s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min)];
         s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns];
+        s.choice = [cfg.position];
     });
 
     let k = scale();
