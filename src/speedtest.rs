@@ -12,7 +12,7 @@ use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 const HOST: &str = "speed.cloudflare.com";
 pub const PHASE_S: f64 = 8.0; // length of the download and of the upload part
 const WARMUP_S: f64 = 1.5; // the first part of each is left out (connections speeding up)
-const STREAMS: usize = 4; // parallel connections
+const STREAMS: usize = 4; // parallel connections in Multi mode (Single uses one)
 const DOWN_REQUEST_BYTES: u64 = 25_000_000; // asked for per download request
 const UP_REQUEST_BYTES: u32 = 8_000_000; // sent per upload request
 const CHUNK: usize = 64 * 1024;
@@ -51,6 +51,7 @@ pub struct Live {
     pub server: String, // "London", or the airport code when the city isn't known
     pub vpn: String,    // VPN name, or empty
     pub error: String,
+    pub single: bool, // one connection instead of several (like a single download)
 }
 
 impl Live {
@@ -74,6 +75,7 @@ pub struct Entry {
     pub vpn: String,
     pub jitter_ms: Option<f64>,
     pub loss: Option<f64>,
+    pub single: bool,
 }
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -118,6 +120,7 @@ pub fn open() {
         server: String::new(),
         vpn,
         error: String::new(),
+        single: CONFIG.lock().unwrap().speed_single,
     });
     SCREEN.store(true, Relaxed);
     redraw();
@@ -133,6 +136,25 @@ pub fn press() {
         _ => close(),
     }
     redraw();
+}
+
+/// Multi / Single, picked on the ready screen; remembered for next time.
+pub fn set_single(single: bool) {
+    if running() {
+        return;
+    }
+    set(|l| l.single = single);
+    let mut cfg = CONFIG.lock().unwrap().clone();
+    if cfg.speed_single != single {
+        cfg.speed_single = single;
+        apply_config(cfg);
+    }
+    redraw();
+}
+
+/// "Multi" / "Single"
+pub fn mode_name(single: bool) -> &'static str {
+    if single { "Single" } else { "Multi" }
 }
 
 /// Back to the island without testing.
@@ -272,9 +294,10 @@ fn run_phase(phase: Phase) -> Result<(f64, Option<f64>), String> {
     let start = Instant::now();
     let mut samples: Vec<(f64, u64)> = vec![(0.0, 0)];
     let mut warm: Option<(f64, u64)> = None;
+    let streams = if LIVE.lock().unwrap().as_ref().is_some_and(|l| l.single) { 1 } else { STREAMS };
 
     std::thread::scope(|s| {
-        for _ in 0..STREAMS {
+        for _ in 0..streams {
             s.spawn(|| {
                 if let Some(http) = Http::open() {
                     while !stop.load(Relaxed) {
@@ -518,7 +541,7 @@ pub fn entry_title(e: &Entry) -> String {
     if !e.vpn.is_empty() {
         s += &format!("  \u{00B7}  via {}", e.vpn);
     }
-    s
+    s + "  \u{00B7}  " + mode_name(e.single)
 }
 
 /// Card text in settings: "↓ 94.3  ↑ 18.2 Mbps · ping 23 ms (loaded 180/95) · jitter 4 ms · loss 0%"
@@ -567,6 +590,7 @@ pub fn load() {
                 vpn: f[7].to_string(),
                 jitter_ms: f.get(8).and_then(|s| opt(s)),
                 loss: f.get(9).and_then(|s| opt(s)),
+                single: f.get(10) == Some(&"single"), // older results were all Multi
             })
         })
         .collect();
@@ -587,6 +611,7 @@ fn save_result(l: &Live) {
         vpn: l.vpn.clone(),
         jitter_ms: l.jitter_ms,
         loss: l.loss(),
+        single: l.single,
     };
     let mut list = RESULTS.lock().unwrap();
     list.insert(0, entry);
@@ -596,8 +621,8 @@ fn save_result(l: &Live) {
         .iter()
         .map(|e| {
             format!(
-                "{}\t{:.0}\t{:.0}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-                e.when, e.down, e.up, e.idle_ms, n(e.load_down_ms), n(e.load_up_ms), e.server, e.vpn, n(e.jitter_ms), n(e.loss)
+                "{}\t{:.0}\t{:.0}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                e.when, e.down, e.up, e.idle_ms, n(e.load_down_ms), n(e.load_up_ms), e.server, e.vpn, n(e.jitter_ms), n(e.loss), if e.single { "single" } else { "multi" }
             )
         })
         .collect();

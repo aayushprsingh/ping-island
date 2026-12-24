@@ -160,10 +160,11 @@ struct Config {
     accent: u32,         // index into ACCENTS
     see_through: u32,    // % the glass lets the desktop show through
     theme: u32,          // index into THEMES
+    speed_single: bool,  // speed test over one connection instead of several
 }
 
 static CONFIG: Mutex<Config> =
-    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, graph_view: 0, position: 0, accent: 0, see_through: 8, theme: 0 });
+    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, graph_view: 0, position: 0, accent: 0, see_through: 8, theme: 0, speed_single: false });
 static TRAFFIC: Mutex<VecDeque<(Instant, u64, u64)>> = Mutex::new(VecDeque::new()); // (when, up B/s, down B/s), every second
 static DNS_DOWN: AtomicBool = AtomicBool::new(false); // lookups failing while the ping works
 static PING_THREAD: OnceLock<std::thread::Thread> = OnceLock::new(); // woken early when settings change
@@ -227,6 +228,7 @@ static MOUSE: Mutex<(f32, f32)> = Mutex::new((-1.0, -1.0)); // pointer in the wi
 static SPEED_ICON: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // where the gauge icon was drawn: x, y, w, h
 static SPEED_BUTTON: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // Start / Stop / Cancel
 static SPEED_CLOSE: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // Cancel next to Start (before a test)
+static SPEED_MODES: Mutex<[[f32; 4]; 2]> = Mutex::new([[0.0; 4]; 2]); // Multi / Single (before a test)
 static HOT: AtomicU32 = AtomicU32::new(0); // which of those the pointer is on (to redraw on change)
 
 fn inside(r: [f32; 4], p: (f32, f32)) -> bool {
@@ -435,6 +437,7 @@ fn load_config() {
                 "accent" => cfg.accent = v.parse().unwrap_or(0).min(ACCENTS.len() as u32 - 1),
                 "see_through" => cfg.see_through = v.parse().unwrap_or(8).min(SEE_THROUGH_MAX),
                 "theme" => cfg.theme = v.parse().unwrap_or(0).min(THEMES.len() as u32 - 1),
+                "speed_single" => cfg.speed_single = v == "1",
                 _ => {}
             }
         }
@@ -464,10 +467,10 @@ fn apply_config(cfg: Config) {
 
 fn save_config(cfg: &Config) {
     let text = format!(
-        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\ngraph_view={}\nposition={}\naccent={}\nsee_through={}\ntheme={}\n",
+        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\ngraph_view={}\nposition={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\n",
         cfg.host, cfg.interval_s, cfg.warn_ms, cfg.vpn_match, cfg.graph_min, cfg.bar_traffic as u8,
         cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_windows as u8, cfg.router,
-        cfg.dns_name, cfg.alert_dns as u8, cfg.graph_view, cfg.position, cfg.accent, cfg.see_through, cfg.theme
+        cfg.dns_name, cfg.alert_dns as u8, cfg.graph_view, cfg.position, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8
     );
     let _ = std::fs::write(config_path(), text);
 }
@@ -1248,10 +1251,10 @@ unsafe fn draw_speed(g: &Gfx, w: f32, a: f32) {
     let title_w = g.text_width("Speed test", res.small_bold) + 4.0 * k;
     g.text("Speed test", res.small_bold, pad, hy, title_w, hh, argb(TEXT, a), 0);
     let server = match (l.phase, l.server.is_empty()) {
-        (_, false) => format!("server  {}", l.server),
+        (_, false) => format!("{}  \u{00B7}  {}", l.server, speedtest::mode_name(l.single)),
         (Phase::Ready, true) => "Cloudflare".to_string(),
         (Phase::Ping, true) => "finding server\u{2026}".to_string(),
-        _ => "server  ?".to_string(),
+        _ => format!("server ?  \u{00B7}  {}", speedtest::mode_name(l.single)),
     };
     let server_w = (g.text_width(&server, res.small) + 4.0 * k).min(inner / 2.0);
     g.text(&server, res.small, w - pad - server_w, hy, server_w, hh, argb(MUTED, a), 2);
@@ -1293,8 +1296,40 @@ unsafe fn draw_speed(g: &Gfx, w: f32, a: f32) {
     let sizes: Vec<(f32, f32)> = items.iter().map(|(lb, v, _)| (g.text_width(lb, res.small), g.text_width(v, res.small))).collect();
     let total: f32 = sizes.iter().map(|(lw, vw)| lw + gap + vw).sum::<f32>() + 2.0 * (sep_w + 2.0 * sep_gap);
     let (sy, sh) = (142.0 * k, 14.0 * k);
+    if l.phase == Phase::Ready {
+        // Like speedtest.net: Multi (several connections, the line's full speed) or
+        // Single (one connection, like one download).
+        let label = "Connections";
+        let lw = g.text_width(label, res.small) + 4.0 * k;
+        let seg_w: Vec<f32> = [false, true].iter().map(|&s| g.text_width(speedtest::mode_name(s), res.small_bold) + 18.0 * k).collect();
+        let (seg_h, seg_y) = (18.0 * k, sy - 2.0 * k);
+        let total = lw + 8.0 * k + seg_w[0] + seg_w[1];
+        let mut x = (w - total) / 2.0;
+        g.text(label, res.small, x, sy, lw, sh, argb(MUTED, a), 0);
+        x += lw + 8.0 * k;
+        g.fill_round(x, seg_y, seg_w[0] + seg_w[1], seg_h, seg_h / 2.0, argb(0xFFFFFF, 0.08 * a));
+        let mut rects = [[0.0f32; 4]; 2];
+        for (n, single) in [false, true].into_iter().enumerate() {
+            let r = [x, seg_y, seg_w[n], seg_h];
+            let on = l.single == single;
+            if on {
+                g.fill_round(r[0], r[1], r[2], r[3], seg_h / 2.0, argb(accent(), 0.35 * a));
+            } else if mouse_over(r) {
+                g.fill_round(r[0], r[1], r[2], r[3], seg_h / 2.0, argb(0xFFFFFF, 0.08 * a));
+            }
+            g.text(speedtest::mode_name(single), res.small_bold, r[0], r[1], r[2], r[3], argb(if on { TEXT } else { MUTED }, a), 1);
+            rects[n] = r;
+            x += seg_w[n];
+        }
+        *SPEED_MODES.lock().unwrap() = rects;
+    } else {
+        *SPEED_MODES.lock().unwrap() = [[0.0; 4]; 2];
+    }
     let mut x = (w - total) / 2.0;
     for (n, ((lb, v, color), (lw, vw))) in items.iter().zip(&sizes).enumerate() {
+        if l.phase == Phase::Ready {
+            break; // the mode switch is there instead
+        }
         if n > 0 {
             x += sep_gap;
             g.text("\u{00B7}", res.small, x, sy, sep_w + 2.0 * k, sh, argb(MUTED, a), 0);
@@ -1847,6 +1882,8 @@ unsafe fn redraw_if_hot_changed(hwnd: HWND) {
             2
         } else if mouse_over(*SPEED_CLOSE.lock().unwrap()) {
             3
+        } else if let Some(n) = SPEED_MODES.lock().unwrap().iter().position(|r| mouse_over(*r)) {
+            4 + n as u32
         } else {
             0
         }
@@ -2066,6 +2103,8 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     speedtest::press();
                 } else if inside(*SPEED_CLOSE.lock().unwrap(), p) {
                     speedtest::close();
+                } else if let Some(n) = SPEED_MODES.lock().unwrap().iter().position(|r| inside(*r, p)) {
+                    speedtest::set_single(n == 1);
                 }
                 return 0;
             }
