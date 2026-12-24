@@ -346,7 +346,11 @@ unsafe fn draw(g: &Gfx) {
             _ => row.title.to_string(),
         };
         g.text(&title, f.body, x + 18.0 * k, y + 13.0 * k, text_w, 22.0 * k, argb(TEXT, 1.0), 0);
-        g.text(&desc, f.desc, x + 18.0 * k, y + 35.0 * k, text_w, 20.0 * k, argb(MUTED, 1.0), 0);
+        if matches!(row.ctl, Ctl::Text(0)) {
+            draw_picks(g, j); // the server card has quick choices where the description goes
+        } else {
+            g.text(&desc, f.desc, x + 18.0 * k, y + 35.0 * k, text_w, 20.0 * k, argb(MUTED, 1.0), 0);
+        }
         draw_control(g, j, row.ctl);
     }
 }
@@ -488,6 +492,61 @@ unsafe fn draw_control(g: &Gfx, j: usize, ctl: Ctl) {
             g.text(label, f.body, x, y, w, h, argb(KNOB_ON, 1.0), 1);
         }
     }
+}
+
+// ---- Quick server choices (on the server card) ----
+const PICKS: [(&str, &str); 3] = [("Google", "8.8.8.8"), ("Cloudflare", "1.1.1.1"), ("Router", "")];
+const PICK_W: [f32; 3] = [54.0, 72.0, 54.0];
+
+/// A quick choice's chip on card j: x, y, width, height.
+fn pick_rect(j: usize, n: usize) -> (f32, f32, f32, f32) {
+    let (x, y, _, _) = card_rect(j);
+    let left: f32 = PICK_W[..n].iter().map(|w| w + 6.0).sum();
+    (x + 18.0 + left, y + 37.0, PICK_W[n], 21.0)
+}
+
+/// The address a quick choice stands for: the router is the one set on this tab, else the Wi-Fi's.
+fn pick_value(n: usize) -> Option<String> {
+    match PICKS[n].1 {
+        "" => {
+            let set = CONFIG.lock().unwrap().router.clone();
+            if !set.is_empty() {
+                return Some(set);
+            }
+            LAN.lock().unwrap().as_ref().and_then(|l| l.gateway).map(|g| g.to_string())
+        }
+        ip => Some(ip.to_string()),
+    }
+}
+
+unsafe fn draw_picks(g: &Gfx, j: usize) {
+    let k = scale();
+    let f = fonts();
+    let host = CONFIG.lock().unwrap().host.clone();
+    for n in 0..PICKS.len() {
+        let (x, y, w, h) = pick_rect(j, n);
+        let (x, y, w, h) = (x * k, y * k, w * k, h * k);
+        let value = pick_value(n);
+        let chosen = value.as_deref() == Some(host.as_str());
+        if chosen {
+            g.fill_round(x, y, w, h, h / 2.0, argb(accent(), 1.0));
+            g.text(PICKS[n].0, f.desc, x, y, w, h, argb(KNOB_ON, 1.0), 1);
+        } else {
+            g.fill_round(x, y, w, h, h / 2.0, argb(FIELD, 1.0));
+            g.stroke_round(x, y, w, h, h / 2.0, argb(FIELD_EDGE, 1.0));
+            let ink = if value.is_some() { TEXT } else { MUTED }; // no router found: greyed out
+            g.text(PICKS[n].0, f.desc, x, y, w, h, argb(ink, 1.0), 1);
+        }
+    }
+}
+
+/// Which quick choice is under a point on the current page.
+fn pick_at(page: usize, x: f32, y: f32) -> Option<usize> {
+    let (j, _) = page_rows(page).find(|(_, r)| matches!(r.ctl, Ctl::Text(0)))?;
+    (0..PICKS.len()).find(|&n| {
+        let (px, py, pw, ph) = pick_rect(j, n);
+        x >= px && x < px + pw && y >= py && y < py + ph
+    })
 }
 
 /// Which button is under a point on the current page.
@@ -677,6 +736,13 @@ pub unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 SetFocus(hwnd);
                 if let Some((_, Row { ctl: Ctl::Button(label), .. })) = page_rows(page).nth(j) {
                     press(label);
+                }
+            } else if let Some(n) = pick_at(page, x, y) {
+                SetFocus(hwnd);
+                if let Some(value) = pick_value(n) {
+                    let edit = ST.with(|s| s.borrow().edits[0]);
+                    SetWindowTextW(edit, wide(&value).as_ptr());
+                    apply(hwnd);
                 }
             } else if let Some((i, step)) = choice_at(page, x, y) {
                 SetFocus(hwnd);
