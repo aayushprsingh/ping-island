@@ -132,7 +132,10 @@ pub fn press() {
     let phase = LIVE.lock().unwrap().as_ref().map(|l| l.phase);
     match phase {
         Some(Phase::Ready) => begin(),
-        Some(_) if running() => CANCEL.store(true, Relaxed),
+        Some(_) if running() => {
+            CANCEL.store(true, Relaxed);
+            abort_requests();
+        }
         _ => close(),
     }
     redraw();
@@ -161,6 +164,7 @@ pub fn mode_name(single: bool) -> &'static str {
 pub fn close() {
     if running() {
         CANCEL.store(true, Relaxed);
+        abort_requests();
     }
     SCREEN.store(false, Relaxed);
     redraw();
@@ -171,6 +175,7 @@ fn begin() {
         return;
     }
     CANCEL.store(false, Relaxed);
+    ABORTING.store(false, Relaxed);
     set(|l| {
         l.phase = Phase::Ping;
         l.phase_start = Instant::now();
@@ -289,6 +294,7 @@ fn run_phase(phase: Phase) -> Result<(f64, Option<f64>), String> {
         l.now_bps = 0.0;
     });
     BYTES.store(0, Relaxed);
+    ABORTING.store(false, Relaxed);
     let stop = AtomicBool::new(false);
     let loaded: Mutex<Vec<f64>> = Mutex::new(Vec::new());
     let start = Instant::now();
@@ -344,6 +350,9 @@ fn run_phase(phase: Phase) -> Result<(f64, Option<f64>), String> {
             }
         }
         stop.store(true, Relaxed);
+        // Requests still waiting on a slow line would hold the test here for seconds
+        // (up to the 5 s timeouts): cut them off so the next part starts on time.
+        abort_requests();
     });
 
     let (t_end, b_end) = *samples.last().unwrap();
@@ -362,6 +371,42 @@ fn median(v: &mut [f64]) -> Option<f64> {
     }
     v.sort_by(|a, b| a.total_cmp(b));
     Some(v[v.len() / 2])
+}
+
+// ---- Cutting requests off ----
+// WinHTTP calls here block until data comes or a 5 s timeout. Closing a request's
+// handle from another thread makes its blocked call return at once, so every
+// request is listed while open: whoever takes it off the list closes it.
+static OPEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static ABORTING: AtomicBool = AtomicBool::new(false); // no new requests until the next part starts
+
+/// Lists a new request; false (and closed) when the part is already over.
+unsafe fn track(req: *mut c_void) -> bool {
+    let mut open = OPEN.lock().unwrap();
+    if ABORTING.load(Relaxed) {
+        WinHttpCloseHandle(req);
+        return false;
+    }
+    open.push(req as usize);
+    true
+}
+
+/// Done with a request: close it, unless it was already cut off (and closed).
+unsafe fn finish(req: *mut c_void) {
+    let mut open = OPEN.lock().unwrap();
+    if let Some(i) = open.iter().position(|&r| r == req as usize) {
+        open.swap_remove(i);
+        WinHttpCloseHandle(req);
+    }
+}
+
+/// Cuts off every open request (their blocked calls fail straight away).
+fn abort_requests() {
+    let mut open = OPEN.lock().unwrap();
+    ABORTING.store(true, Relaxed);
+    for req in open.drain(..) {
+        unsafe { WinHttpCloseHandle(req as *mut c_void) };
+    }
 }
 
 // ---- HTTPS ----
@@ -396,8 +441,13 @@ impl Http {
         }
     }
 
+    /// A new request, listed so it can be cut off; null if it can't be made (or the part is over).
     unsafe fn request(&self, verb: &str, path: &str) -> *mut c_void {
-        WinHttpOpenRequest(self.conn, wide(verb).as_ptr(), wide(path).as_ptr(), null(), null(), null(), WINHTTP_FLAG_SECURE)
+        let req = WinHttpOpenRequest(self.conn, wide(verb).as_ptr(), wide(path).as_ptr(), null(), null(), null(), WINHTTP_FLAG_SECURE);
+        if req.is_null() || !track(req) {
+            return null_mut();
+        }
+        req
     }
 
     /// Time for a tiny request on this (kept-open) connection, in ms;
@@ -426,7 +476,7 @@ impl Http {
                     }
                 }
             }
-            WinHttpCloseHandle(req);
+            finish(req);
             ok.then_some((ms, ray))
         }
     }
@@ -449,7 +499,7 @@ impl Http {
                     BYTES.fetch_add(n as u64, Relaxed);
                 }
             }
-            WinHttpCloseHandle(req);
+            finish(req);
             ok
         }
     }
@@ -475,7 +525,7 @@ impl Http {
             if ok && sent == UP_REQUEST_BYTES {
                 WinHttpReceiveResponse(req, null_mut());
             }
-            WinHttpCloseHandle(req);
+            finish(req);
             ok
         }
     }
