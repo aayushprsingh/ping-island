@@ -121,6 +121,7 @@ static CONFIG: Mutex<Config> =
     Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, graph_view: 0 });
 static TRAFFIC: Mutex<VecDeque<(Instant, u64, u64)>> = Mutex::new(VecDeque::new()); // (when, up B/s, down B/s), every second
 static DNS_DOWN: AtomicBool = AtomicBool::new(false); // lookups failing while the ping works
+static PING_THREAD: OnceLock<std::thread::Thread> = OnceLock::new(); // woken early when settings change
 static ROUTER_MS: AtomicI32 = AtomicI32::new(-2); // router ping: -2 = none, -1 = no reply, -3 = can't be pinged (VPN firewall / router ignores pings), else ms
 #[derive(Clone)]
 struct Alert {
@@ -272,6 +273,9 @@ fn apply_config(cfg: Config) {
         PING_MS.store(-2, Relaxed);
     }
     KICK.store(true, Relaxed);
+    if let Some(t) = PING_THREAD.get() {
+        t.unpark();
+    }
     unsafe { PostMessageW(MAIN_HWND.load(Relaxed) as HWND, WM_APP_UPDATE, 0, 0) };
 }
 
@@ -640,6 +644,8 @@ fn ping_loop() {
     lan::init_thread();
     let (mut fails, mut offline_alerted, mut slow_alerted) = (0u32, false, false);
     let mut router_pingable = false; // the router has answered since it last ignored us
+    let mut round = 0u32;
+    let _ = PING_THREAD.set(std::thread::current());
     loop {
         let cfg = CONFIG.lock().unwrap().clone();
         let ms = if icmp == INVALID_HANDLE_VALUE { -1 } else { ping_once(icmp, &cfg.host, PING_TIMEOUT_MS) };
@@ -654,11 +660,23 @@ fn ping_loop() {
                 h.pop_front();
             }
         }
+        // Wi-Fi name / signal / router address: every 5th round (they change rarely),
+        // and every round while the ping fails (then it matters what changed).
+        round = round.wrapping_add(1);
+        if round % 5 == 1 || ms < 0 {
+            *LAN.lock().unwrap() = lan::current();
+        }
         // Router: the one we're told to use, else the Wi-Fi's gateway.
-        let lan_now = lan::current();
-        let router = if cfg.router.is_empty() { lan_now.as_ref().and_then(|l| l.gateway).map(|g| g.to_string()) } else { Some(cfg.router.clone()) };
-        *LAN.lock().unwrap() = lan_now;
+        let router = if cfg.router.is_empty() {
+            LAN.lock().unwrap().as_ref().and_then(|l| l.gateway).map(|g| g.to_string())
+        } else {
+            Some(cfg.router.clone())
+        };
+        // A router that can't be pinged from here is only retried every 15th round,
+        // unless the internet is down (then we want to know about the router).
+        let skip_router = ROUTER_MS.load(Relaxed) == -3 && ms >= 0 && round % 15 != 1;
         let mut router_ms = match &router {
+            _ if skip_router => -3,
             Some(r) => ping_once(icmp, r, 1000),
             None => -2,
         };
@@ -729,10 +747,14 @@ fn ping_loop() {
         }
         unsafe { PostMessageW(MAIN_HWND.load(Relaxed) as HWND, WM_APP_UPDATE, 0, 0) };
 
-        let mut waited = 0;
-        while waited < cfg.interval_s * 1000 && !KICK.swap(false, Relaxed) {
-            std::thread::sleep(Duration::from_millis(100));
-            waited += 100;
+        // Sleep until the next round, or until new settings wake us (apply_config unparks).
+        let next = Instant::now() + Duration::from_secs(cfg.interval_s as u64);
+        while !KICK.swap(false, Relaxed) {
+            let now = Instant::now();
+            if now >= next {
+                break;
+            }
+            std::thread::park_timeout(next - now);
         }
     }
 }
@@ -1315,6 +1337,32 @@ unsafe fn render(hwnd: HWND) {
     ReleaseDC(null_mut(), screen);
 }
 
+/// What the closed bar shows; when this is unchanged, redrawing it changes nothing.
+fn bar_look() -> String {
+    let st = status();
+    let traffic = if CONFIG.lock().unwrap().bar_traffic {
+        format!("{}|{}", speed(UP_BPS.load(Relaxed)), speed(DOWN_BPS.load(Relaxed)))
+    } else {
+        String::new()
+    };
+    format!("{}|{:x}|{:x}|{}", st.short, st.color, vpn_color(), traffic)
+}
+
+/// Redraws, except when only the closed bar is on screen and it would look the same.
+/// (The open island has a graph and more, so it always redraws.)
+unsafe fn render_if_changed(hwnd: HWND) {
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    let closed = f32::from_bits(ANIM.load(Relaxed)) == 0.0;
+    let look = bar_look();
+    let mut last = LAST.lock().unwrap();
+    if closed && *last == look {
+        return;
+    }
+    *last = if closed { look } else { String::new() }; // after the island, draw the bar fresh once
+    drop(last);
+    render(hwnd);
+}
+
 unsafe fn anim_step(hwnd: HWND) {
     let alert = alert_on();
     let target = if HOVER.load(Relaxed) || alert { 1.0 } else { 0.0 };
@@ -1457,6 +1505,16 @@ unsafe fn add_tray(hwnd: HWND) {
 }
 
 unsafe fn update_tray(hwnd: HWND) {
+    // Skip when nothing on the tray icon changed.
+    static LAST: Mutex<(String, u32)> = Mutex::new((String::new(), 0));
+    let now = (tooltip(), status().color);
+    {
+        let mut last = LAST.lock().unwrap();
+        if *last == now {
+            return;
+        }
+        *last = now;
+    }
     let mut n = tray_data(hwnd);
     n.uFlags = NIF_TIP;
     let color = status().color;
@@ -1507,13 +1565,13 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_APP_UPDATE => {
             update_tray(hwnd);
-            render(hwnd);
+            render_if_changed(hwnd);
             settings::refresh();
         }
         WM_TIMER if wp == TIMER_HOVER => hover_check(hwnd),
         WM_APP_TRAFFIC => {
             if f32::from_bits(ANIM.load(Relaxed)) > 0.0 || CONFIG.lock().unwrap().bar_traffic {
-                render(hwnd); // only redraw when the speeds are on screen
+                render_if_changed(hwnd); // only when the speeds are on screen, and changed
             }
         }
         WM_MOUSEMOVE => {

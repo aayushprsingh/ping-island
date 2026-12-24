@@ -153,12 +153,21 @@ fn wifi_rssi() -> Option<i32> {
     const OPCODE_RSSI: i32 = 0x1000_0102;
     const STATE_CONNECTED: i32 = 1;
     let mut rssi = None;
-    unsafe {
-        let mut version = 0u32;
-        let mut handle: HANDLE = null_mut();
-        if WlanOpenHandle(2, null(), &mut version, &mut handle) != 0 {
-            return None;
+    // One Wi-Fi API handle, opened once and kept (opening one each time is the slow part).
+    thread_local! { static WLAN: std::cell::Cell<HANDLE> = const { std::cell::Cell::new(null_mut()) }; }
+    let handle = WLAN.with(|h| {
+        if h.get().is_null() {
+            let (mut version, mut new) = (0u32, null_mut());
+            if unsafe { WlanOpenHandle(2, null(), &mut version, &mut new) } == 0 {
+                h.set(new);
+            }
         }
+        h.get()
+    });
+    if handle.is_null() {
+        return None;
+    }
+    unsafe {
         let mut ifaces: *mut WLAN_INTERFACE_INFO_LIST = null_mut();
         if WlanEnumInterfaces(handle, null(), &mut ifaces) == 0 {
             let list = std::slice::from_raw_parts((*ifaces).InterfaceInfo.as_ptr(), (*ifaces).dwNumberOfItems as usize);
@@ -175,7 +184,6 @@ fn wifi_rssi() -> Option<i32> {
             }
             WlanFreeMemory(ifaces as *const c_void);
         }
-        WlanCloseHandle(handle, null());
     }
     rssi
 }
@@ -239,9 +247,21 @@ thread_local! {
     static CLEANED: RefCell<(String, String)> = const { RefCell::new((String::new(), String::new())) };
 }
 
+thread_local! {
+    // (adapter id, network name, when looked up): the name only changes with the network.
+    static NAME: RefCell<(String, String, Option<Instant>)> = const { RefCell::new((String::new(), String::new(), None)) };
+}
+const NAME_REFRESH: Duration = Duration::from_secs(60);
+
 pub fn current() -> Option<Lan> {
     let (kind, guid, gateway) = active_adapter()?;
-    let mut name = network_name(&guid).unwrap_or_default();
+    let mut name = NAME.with(|n| {
+        let mut n = n.borrow_mut();
+        if n.0 != guid || n.2.is_none_or(|t| t.elapsed() > NAME_REFRESH) {
+            *n = (guid.clone(), network_name(&guid).unwrap_or_default(), Some(Instant::now()));
+        }
+        n.1.clone()
+    });
     if kind == "Wi-Fi" && !name.is_empty() {
         name = CLEANED.with(|c| {
             let mut c = c.borrow_mut();
