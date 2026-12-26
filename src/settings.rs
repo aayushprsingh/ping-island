@@ -946,6 +946,13 @@ pub unsafe fn open() {
 }
 
 /// Called when new ping / VPN data arrives, so the "Found now" card stays current.
+/// The kill switch was switched from the island: show the switch as it is now.
+pub fn sync_kill_switch() {
+    let on = CONFIG.lock().unwrap().kill_switch;
+    ST.with(|s| s.borrow_mut().toggles[7] = on);
+    unsafe { refresh() };
+}
+
 pub unsafe fn refresh() {
     let hwnd = SETTINGS_HWND.load(Relaxed);
     if !hwnd.is_null() {

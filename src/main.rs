@@ -232,6 +232,7 @@ static PINNED: AtomicBool = AtomicBool::new(false); // double-click keeps the is
 static SKIP_UP: AtomicBool = AtomicBool::new(false); // ignore the mouse release that ends a double-click
 static OUTSIDE_MS: AtomicU32 = AtomicU32::new(0);
 static MOUSE: Mutex<(f32, f32)> = Mutex::new((-1.0, -1.0)); // pointer in the widget (client px); -1 when away
+static KILL_ICON: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // the island's kill switch button: x, y, w, h
 static SPEED_ICON: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // where the gauge icon was drawn: x, y, w, h
 static SPEED_BUTTON: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // Start / Stop / Cancel
 static SPEED_CLOSE: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // Cancel next to Start (before a test)
@@ -1473,6 +1474,39 @@ unsafe fn draw_lock(g: &Gfx, x: f32, cy: f32, open: bool, color: u32) {
     }
 }
 
+/// A small shield, 8 x 10 logical px, its left edge at x and centred on cy: the kill
+/// switch. Filled while it's in force, an outline otherwise.
+unsafe fn draw_shield(g: &Gfx, x: f32, cy: f32, filled: bool, color: u32) {
+    let k = scale();
+    let (w, h) = (8.0 * k, 10.0 * k);
+    let (top, mid) = (cy - h / 2.0, x + w / 2.0);
+    let pts = [
+        (x, top + 1.2 * k),
+        (mid, top),
+        (x + w, top + 1.2 * k),
+        (x + w, top + h * 0.45),
+        (mid, top + h),
+        (x, top + h * 0.45),
+    ];
+    if filled {
+        g.fill_poly(&pts, color);
+    } else {
+        let mut ring = pts.to_vec();
+        ring.push(pts[0]);
+        g.stroke(&ring, color, 1.2 * k);
+    }
+}
+
+/// Kill switch look: (filled, colour) for the shield.
+fn kill_look() -> (bool, u32) {
+    match *killswitch::STATE.lock().unwrap() {
+        killswitch::State::Active if killswitch::blocking() => (true, BAD),
+        killswitch::State::Active => (true, VPN_ON),
+        killswitch::State::Paused => (false, SLOW),
+        _ => (false, MUTED),
+    }
+}
+
 /// The small gauge icon in the island's footer that starts a speed test.
 unsafe fn draw_gauge_icon(g: &Gfx, cx: f32, cy: f32, color: u32) {
     let k = scale();
@@ -1545,7 +1579,13 @@ unsafe fn draw_pill(g: &Gfx, w: f32, h: f32, st: &Status, a: f32) {
     let vpn_color = vpn_color();
     let vpn_w = g.text_width("VPN", res.pill_small);
     g.text("VPN", res.pill_small, 0.0, 0.0, w - pad, h, argb(vpn_color, a), 2);
-    draw_lock(g, w - pad - vpn_w - 3.0 * k - 7.0 * k, h / 2.0, vpn_state() != VpnState::On, argb(vpn_color, a));
+    if CONFIG.lock().unwrap().kill_switch {
+        let (filled, color) = kill_look();
+        let color = if color == MUTED { vpn_color } else { color };
+        draw_shield(g, w - pad - vpn_w - 3.0 * k - 8.0 * k, h / 2.0, filled, argb(color, a));
+    } else {
+        draw_lock(g, w - pad - vpn_w - 3.0 * k - 7.0 * k, h / 2.0, vpn_state() != VpnState::On, argb(vpn_color, a));
+    }
 }
 
 unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
@@ -1575,6 +1615,15 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     let chip_x = w - pad - chip_w;
     draw_lock(g, chip_x + 6.0 * k, chip_y + chip_h / 2.0, state != VpnState::On, argb(chip_fg, a));
     g.text(chip_text, res.small_bold, chip_x + 6.0 * k + lock_w + 2.0 * k, chip_y, chip_w - lock_w - 10.0 * k, chip_h, argb(chip_fg, a), 1);
+    // Kill switch button: a shield in a circle; click to switch it (after a confirm card).
+    let ks = [chip_x - 5.0 * k - chip_h, chip_y, chip_h, chip_h];
+    let (ks_filled, ks_color) = kill_look();
+    let ks_bg = if ks_color == MUTED { 0xFFFFFF } else { ks_color };
+    let ks_alpha = if mouse_over(ks) { 0.30 } else if ks_color == MUTED { 0.08 } else { 0.22 };
+    g.fill_round(ks[0], ks[1], ks[2], ks[3], chip_h / 2.0, argb(ks_bg, ks_alpha * a));
+    draw_shield(g, ks[0] + chip_h / 2.0 - 4.0 * k, chip_y + chip_h / 2.0, ks_filled, argb(ks_color, a));
+    *KILL_ICON.lock().unwrap() = ks;
+    let chip_w = chip_w + chip_h + 5.0 * k; // the header makes room for both
     let header = match LAN.lock().unwrap().clone() {
         Some(l) if !l.name.is_empty() => format!("{}  \u{00B7}  {}", l.kind, l.name),
         Some(l) => l.kind.to_string(),
@@ -1980,6 +2029,8 @@ unsafe fn redraw_if_hot_changed(hwnd: HWND) {
         }
     } else if mouse_over(*SPEED_ICON.lock().unwrap()) {
         1
+    } else if mouse_over(*KILL_ICON.lock().unwrap()) {
+        10
     } else {
         0
     };
@@ -2203,13 +2254,23 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             // A click on an alert card closes it; its button (if any) does its job first.
             if alert_on() {
                 if inside(*ALERT_BUTTON.lock().unwrap(), p) {
-                    killswitch::allow_anyway(); // the only alert button so far
+                    let label = SHOWN_ALERT.lock().unwrap().as_ref().and_then(|al| al.button);
+                    match label {
+                        Some("Allow internet") => killswitch::allow_anyway(),
+                        Some("Turn on") => killswitch::set(true),
+                        Some("Turn off") => killswitch::set(false),
+                        _ => {}
+                    }
                 }
                 dismiss_alert(hwnd);
                 return 0;
             }
             // Speed test: the gauge icon starts one; on its screen the button cancels / goes back.
             let open = f32::from_bits(ANIM.load(Relaxed)) >= 0.99;
+            if open && !speedtest::screen() && inside(*KILL_ICON.lock().unwrap(), p) {
+                killswitch::confirm();
+                return 0;
+            }
             if open && speedtest::screen() {
                 if inside(*SPEED_BUTTON.lock().unwrap(), p) {
                     speedtest::press();

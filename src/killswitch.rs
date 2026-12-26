@@ -75,6 +75,47 @@ pub fn allow_anyway() {
     WAKE.store(true, Relaxed);
 }
 
+/// The island's shield was clicked: ask first, on a card with the button that does it.
+pub fn confirm() {
+    let on = CONFIG.lock().unwrap().kill_switch;
+    let al = if on {
+        Alert {
+            title: "Turn off kill switch?".into(),
+            text: "Apps can go online without the VPN.".into(),
+            color: SLOW,
+            button: Some("Turn off"),
+            sticky: true,
+        }
+    } else {
+        let text = if !apps::exact() {
+            "Restarts as admin. Only the VPN goes online."
+        } else if VPN_NAME.lock().unwrap().is_none() {
+            "No VPN now, so the internet stops."
+        } else {
+            "Only the VPN goes online."
+        };
+        Alert { title: "Turn on kill switch?".into(), text: text.into(), color: SLOW, button: Some("Turn on"), sticky: true }
+    };
+    push_alert(al);
+}
+
+/// Switches the kill switch on or off (saved). On needs administrator: a normal copy
+/// restarts as administrator (Windows asks first); said no, it stays off.
+pub fn set(on: bool) {
+    let mut cfg = CONFIG.lock().unwrap().clone();
+    cfg.kill_switch = on;
+    *CONFIG.lock().unwrap() = cfg.clone();
+    save_config(&cfg);
+    settings::sync_kill_switch();
+    if on && !apps::exact() && !apps::restart_as_admin() {
+        cfg.kill_switch = false;
+        *CONFIG.lock().unwrap() = cfg.clone();
+        save_config(&cfg);
+        settings::sync_kill_switch();
+    }
+    WAKE.store(true, Relaxed);
+}
+
 /// Waits for the next check, or less if something asked to look again.
 fn nap() {
     for _ in 0..(CHECK_MS / 50) {
