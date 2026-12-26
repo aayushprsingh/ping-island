@@ -168,10 +168,11 @@ struct Config {
     kill_switch: bool,   // only the VPN may reach the internet (needs administrator)
     tooltips: bool,      // describe island items when the pointer rests on them
     open_click: bool,    // the bar opens the island when clicked, not when hovered
+    ks_allow: Vec<String>, // programs the kill switch lets online without the VPN
 }
 
 static CONFIG: Mutex<Config> =
-    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, graph_view: 0, position: 0, accent: 0, see_through: 8, theme: 0, speed_single: false, kill_switch: false, tooltips: true, open_click: false });
+    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, graph_view: 0, position: 0, accent: 0, see_through: 8, theme: 0, speed_single: false, kill_switch: false, tooltips: true, open_click: false, ks_allow: Vec::new() });
 static TRAFFIC: Mutex<VecDeque<(Instant, u64, u64)>> = Mutex::new(VecDeque::new()); // (when, up B/s, down B/s), every second
 static DNS_DOWN: AtomicBool = AtomicBool::new(false); // lookups failing while the ping works
 static PING_THREAD: OnceLock<std::thread::Thread> = OnceLock::new(); // woken early when settings change
@@ -464,6 +465,7 @@ fn load_config() {
                 "kill_switch" => cfg.kill_switch = v == "1",
                 "tooltips" => cfg.tooltips = v == "1",
                 "open_click" => cfg.open_click = v == "1",
+                "ks_allow" => cfg.ks_allow = v.split('|').map(str::trim).filter(|p| !p.is_empty()).map(String::from).collect(),
                 _ => {}
             }
         }
@@ -493,10 +495,10 @@ fn apply_config(cfg: Config) {
 
 fn save_config(cfg: &Config) {
     let text = format!(
-        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\ngraph_view={}\nposition={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nkill_switch={}\ntooltips={}\nopen_click={}\n",
+        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\ngraph_view={}\nposition={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nkill_switch={}\ntooltips={}\nopen_click={}\nks_allow={}\n",
         cfg.host, cfg.interval_s, cfg.warn_ms, cfg.vpn_match, cfg.graph_min, cfg.bar_traffic as u8,
         cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_windows as u8, cfg.router,
-        cfg.dns_name, cfg.alert_dns as u8, cfg.graph_view, cfg.position, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.kill_switch as u8, cfg.tooltips as u8, cfg.open_click as u8
+        cfg.dns_name, cfg.alert_dns as u8, cfg.graph_view, cfg.position, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.kill_switch as u8, cfg.tooltips as u8, cfg.open_click as u8, cfg.ks_allow.join("|")
     );
     let _ = std::fs::write(config_path(), text);
 }

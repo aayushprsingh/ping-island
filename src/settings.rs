@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 
 // ---- Look (logical pixels, colours 0xRRGGBB) ----
 const WIN_W: f32 = 760.0;
-const WIN_H: f32 = 584.0;
+const WIN_H: f32 = 660.0; // room for seven cards
 const SIDEBAR_W: f32 = 232.0;
 const BG: u32 = 0x202020;
 const CARD: u32 = 0x2B2B2B;
@@ -52,6 +52,7 @@ const PAGES: &[Page] = &[
     Page { name: "Speed test", icon: 0xEC4A, color: 0x3BDDE6, subtitle: "Newest first. Start one from the gauge in the island" },
     Page { name: "Outages", icon: 0xE81C, color: BAD, subtitle: "Drops and slow spells, newest first" },
     Page { name: "Appearance", icon: 0xE790, color: 0xFF7AC6, subtitle: "Colours and glass" },
+    Page { name: "Kill switch", icon: 0xEA18, color: VPN_ON, subtitle: "No internet without the VPN, except apps you allow" },
 ];
 
 #[derive(Clone, Copy)]
@@ -61,6 +62,7 @@ enum Ctl {
     Toggle(usize), // index into State::toggles
     Info(usize),   // read-only text from info_text(): 0 = VPN found now, 1-3 = data used, 4-9 = speed tests, 10-14 = outages
     Button(&'static str), // a push button with this label (see press())
+    App(usize),           // a program the kill switch lets through: index into ks_allow, with a Remove button
     Choice(usize),        // one of a few options, ‹ › to step through them: index into CHOICES / State::choice
 }
 
@@ -91,8 +93,7 @@ const ROWS: &[Row] = &[
     Row { page: 3, title: "Test alert", desc: "Send a sample notification now", ctl: Ctl::Button("Send test") },
     Row { page: 2, title: "VPN adapter", desc: "Empty finds it automatically", ctl: Ctl::Text(1) },
     Row { page: 2, title: "Found now", desc: "", ctl: Ctl::Info(0) },
-    Row { page: 2, title: "Kill switch", desc: "No internet unless the VPN is on", ctl: Ctl::Toggle(7) },
-    Row { page: 2, title: "Kill switch now", desc: "", ctl: Ctl::Info(18) },
+
     Row { page: 2, title: "", desc: "", ctl: Ctl::Info(17) },
     Row { page: 2, title: "Leak log", desc: "Each app that skipped the VPN", ctl: Ctl::Button("Open leak log") },
     Row { page: 4, title: "Since the PC started", desc: "", ctl: Ctl::Info(1) },
@@ -118,6 +119,15 @@ const ROWS: &[Row] = &[
     Row { page: 7, title: "Light or dark", desc: "Follows Windows by default", ctl: Ctl::Choice(2) },
     Row { page: 7, title: "Accent colour", desc: "Island edge, buttons, switches", ctl: Ctl::Choice(1) },
     Row { page: 7, title: "See-through", desc: "Desktop showing through", ctl: Ctl::Slider(3) },
+    // Kill switch: the switch (its description says what it's doing), then the apps let through.
+    Row { page: 8, title: "Kill switch", desc: "", ctl: Ctl::Toggle(7) },
+    Row { page: 8, title: "Allowed without the VPN", desc: "Every other app is protected", ctl: Ctl::Button("Add app") },
+    Row { page: 8, title: "No apps allowed", desc: "All apps are kept offline when the VPN drops", ctl: Ctl::Info(19) },
+    Row { page: 8, title: "", desc: "", ctl: Ctl::App(0) },
+    Row { page: 8, title: "", desc: "", ctl: Ctl::App(1) },
+    Row { page: 8, title: "", desc: "", ctl: Ctl::App(2) },
+    Row { page: 8, title: "", desc: "", ctl: Ctl::App(3) },
+    Row { page: 8, title: "", desc: "", ctl: Ctl::App(4) },
 ];
 
 struct SliderDef {
@@ -273,7 +283,9 @@ fn shown(r: &Row) -> bool {
         Ctl::Info(i @ 11..=14) => outage::EVENTS.lock().unwrap().len() > i - 11,
         Ctl::Info(16) => apps::exact(),                 // on: say so ...
         Ctl::Button("Turn on") => !apps::exact(),       // ... off: the button to turn it on
-        _ => true,
+        Ctl::Info(19) => CONFIG.lock().unwrap().ks_allow.is_empty(),
+        Ctl::App(n) => n < CONFIG.lock().unwrap().ks_allow.len(),
+        Ctl::Button("Add app") => true,        _ => true,
     }
 }
 
@@ -349,12 +361,17 @@ unsafe fn draw(g: &Gfx) {
             Ctl::Info(_) => w - 36.0 * k,
             _ => w - 290.0 * k,
         };
+        let allowed = |n: usize| CONFIG.lock().unwrap().ks_allow.get(n).cloned().unwrap_or_default();
         let desc = match row.ctl {
             Ctl::Info(i) => info_text(i),
+            Ctl::Toggle(7) => killswitch::status_text().to_string(),
+            Ctl::App(n) => allowed(n),
+            Ctl::Button("Add app") if CONFIG.lock().unwrap().ks_allow.len() >= ALLOW_MAX => format!("Up to {ALLOW_MAX} apps: remove one to add another"),
             _ => row.desc.to_string(),
         };
         let title = match row.ctl {
             Ctl::Info(i) if row.title.is_empty() => info_title(i),
+            Ctl::App(n) => apps::display_name(&allowed(n)),
             _ => row.title.to_string(),
         };
         g.text(&title, f.body, x + 18.0 * k, y + 13.0 * k, text_w, 22.0 * k, argb(TEXT, 1.0), 0);
@@ -395,6 +412,7 @@ fn info_text(i: usize) -> String {
         15 => return apps::summary(),
         17 => return leak::summary().1,
         18 => return killswitch::status_text().into(),
+        19 => return "All apps are kept offline when the VPN drops".into(),
         16 => return "On: running as administrator until the widget restarts".into(),
         11..=14 => return outage_at(i - 11).map(|e| e.detail).unwrap_or_default(),
         _ => {}
@@ -509,6 +527,14 @@ unsafe fn draw_control(g: &Gfx, j: usize, ctl: Ctl) {
             g.fill_round(x, y, w, h, 5.0 * k, argb(accent(), 1.0));
             g.text(label, f.body, x, y, w, h, argb(KNOB_ON, 1.0), 1);
         }
+        Ctl::App(_) => {
+            // A quieter button than the accent ones: removing isn't the main thing here.
+            let (x, y, w, h) = button_rect(j);
+            let (x, y, w, h) = (x * k, y * k, w * k, h * k);
+            g.fill_round(x, y, w, h, 5.0 * k, argb(FIELD, 1.0));
+            g.stroke_round(x, y, w, h, 5.0 * k, argb(FIELD_EDGE, 1.0));
+            g.text("Remove", f.body, x, y, w, h, argb(TEXT, 1.0), 1);
+        }
     }
 }
 
@@ -578,8 +604,66 @@ fn button_at(page: usize, x: f32, y: f32) -> Option<usize> {
     })
 }
 
+const ALLOW_MAX: usize = 5; // apps the kill switch can let through (cards that fit the page)
+
+/// Which app row's Remove button is under a point on the current page.
+fn remove_at(page: usize, x: f32, y: f32) -> Option<usize> {
+    page_rows(page).find_map(|(j, r)| match r.ctl {
+        Ctl::App(n) => {
+            let (bx, by, bw, bh) = button_rect(j);
+            (x >= bx && x < bx + bw && y >= by && y < by + bh).then_some(n)
+        }
+        _ => None,
+    })
+}
+
+/// Changes the kill switch's allowed apps, saves, and lets the kill switch know.
+fn change_allowed(edit: impl FnOnce(&mut Vec<String>)) {
+    let mut cfg = CONFIG.lock().unwrap().clone();
+    edit(&mut cfg.ks_allow);
+    *CONFIG.lock().unwrap() = cfg.clone();
+    save_config(&cfg);
+    killswitch::wake();
+    unsafe { refresh() };
+}
+
+/// "Add app": pick a program file, and the kill switch lets it through.
+unsafe fn add_allowed_app() {
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    if CONFIG.lock().unwrap().ks_allow.len() >= ALLOW_MAX {
+        return;
+    }
+    let mut file = [0u16; 1024];
+    let filter = wide("Programs (*.exe)\0*.exe\0");
+    let start = wide("C:\\Program Files");
+    let title = wide("Allow an app online without the VPN");
+    let mut ofn: OPENFILENAMEW = zeroed();
+    ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = SETTINGS_HWND.load(Relaxed);
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = file.as_mut_ptr();
+    ofn.nMaxFile = file.len() as u32;
+    ofn.lpstrInitialDir = start.as_ptr();
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if GetOpenFileNameW(&mut ofn) == 0 {
+        return; // cancelled
+    }
+    let len = file.iter().position(|&c| c == 0).unwrap_or(file.len());
+    let path = String::from_utf16_lossy(&file[..len]);
+    change_allowed(|list| {
+        if !list.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
+            list.push(path);
+        }
+    });
+}
+
 /// What a button does.
 fn press(label: &str) {
+    if label == "Add app" {
+        unsafe { add_allowed_app() };
+        return;
+    }
     if label == "Open leak log" {
         leak::open_log();
         return;
@@ -764,6 +848,13 @@ pub unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 ST.with(|s| s.borrow_mut().drag = Some(i));
                 SetCapture(hwnd);
                 drag_to(hwnd, x);
+            } else if let Some(n) = remove_at(page, x, y) {
+                SetFocus(hwnd);
+                change_allowed(|list| {
+                    if n < list.len() {
+                        list.remove(n);
+                    }
+                });
             } else if let Some(j) = button_at(page, x, y) {
                 SetFocus(hwnd);
                 if let Some((_, Row { ctl: Ctl::Button(label), .. })) = page_rows(page).nth(j) {

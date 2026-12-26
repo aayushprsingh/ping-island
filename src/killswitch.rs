@@ -7,6 +7,7 @@
 // traffic has nowhere to go, so nothing leaks, not even for a moment.
 //
 // Let through: the VPN adapter; the VPN app and its server (so it can reconnect);
+// the programs the user allowed in settings (they may go online without the VPN);
 // the local network (router, printer, DNS on the router); this PC itself.
 //
 // Safety: the filters belong to this program's session with the filter engine
@@ -69,6 +70,11 @@ pub fn active() -> bool {
 pub fn blocking() -> bool {
     active() && !VPN_UP.load(Relaxed)
 }
+/// Look again now (the allowed apps changed).
+pub fn wake() {
+    WAKE.store(true, Relaxed);
+}
+
 /// The alert's "Allow internet" button: lifts the block until the VPN is back.
 pub fn allow_anyway() {
     PAUSED.store(true, Relaxed);
@@ -141,7 +147,7 @@ fn blocked_alert() {
 struct Plan {
     vpn: Option<u64>,       // the VPN adapter (LUID), while it's up
     servers: Vec<IpAddr>,   // the VPN's servers
-    apps: Vec<String>,      // the VPN app's programs
+    apps: Vec<String>,      // programs let through: the VPN app's, and the ones the user allowed
 }
 
 pub fn killswitch_loop() {
@@ -177,7 +183,11 @@ pub fn killswitch_loop() {
             continue;
         }
         let was_active = active();
-        let next = Plan { vpn, servers: vpn_servers(), apps: vpn_programs(&mut app_dirs) };
+        let mut programs = vpn_programs(&mut app_dirs);
+        programs.extend(CONFIG.lock().unwrap().ks_allow.iter().cloned());
+        programs.sort();
+        programs.dedup();
+        let next = Plan { vpn, servers: vpn_servers(), apps: programs };
         if engine.is_null() || next != plan {
             let ok = unsafe { rebuild(&mut engine, &mut ids, &next) };
             *STATE.lock().unwrap() = if ok { State::Active } else { State::Failed };
@@ -256,7 +266,7 @@ unsafe fn rebuild(engine: &mut HANDLE, ids: &mut Vec<u64>, plan: &Plan) -> bool 
             }];
             add(layer, 14, FWP_ACTION_PERMIT, &mut c);
         }
-        // The VPN app's programs (so it can reconnect).
+        // The VPN app's programs (so it can reconnect), and the ones the user allowed.
         for path in &plan.apps {
             let mut blob: *mut FWP_BYTE_BLOB = null_mut();
             if FwpmGetAppIdFromFileName0(wide(path).as_ptr(), &mut blob) != 0 || blob.is_null() {
@@ -408,11 +418,11 @@ fn running_programs() -> Vec<String> {
 /// For settings.
 pub fn status_text() -> &'static str {
     match *STATE.lock().unwrap() {
-        State::Off => "Off: apps can use the internet without the VPN",
-        State::NeedsAdmin => "Not active: needs admin. Switch it off and on to restart as admin",
-        State::Failed => "Not active: Windows refused the block",
-        State::Active if !VPN_UP.load(Relaxed) => "Blocking: no VPN, so no internet",
-        State::Active => "Active: only the VPN can reach the internet",
-        State::Paused => "Paused: internet allowed until the VPN is back",
+        State::Off => "Off: apps aren't protected",
+        State::NeedsAdmin => "Needs admin: switch off and on",
+        State::Failed => "Windows refused the block",
+        State::Active if !VPN_UP.load(Relaxed) => "Blocking: no VPN now",
+        State::Active => "On: only the VPN goes online",
+        State::Paused => "Paused until VPN is back",
     }
 }
