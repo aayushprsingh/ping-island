@@ -762,7 +762,9 @@ fn location_loop() {
         let found = loc.is_some();
         if VPN_NAME.lock().unwrap().as_ref().map(|v| v.name.clone()) == last {
             if let (Some(l), Some(vpn)) = (&loc, &last) {
-                vpnlog::seen_at(vpn, &l.place);
+                let proto = VPN_NAME.lock().unwrap().as_ref().and_then(|v| v.protocol).unwrap_or_default();
+                let net = LAN.lock().unwrap().as_ref().map_or(String::new(), |l| if l.name.is_empty() { l.kind.into() } else { l.name.clone() });
+                vpnlog::seen_at(vpnlog::At { vpn: vpn.clone(), name: l.place.clone(), proto: proto.into(), net });
             }
             if found {
                 *VPN_LOC.lock().unwrap() = loc;

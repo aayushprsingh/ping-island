@@ -48,7 +48,7 @@ pub fn text() -> String {
     }
     let host = CONFIG.lock().unwrap().host.clone();
     out += "\r\nVPN LOCATIONS\r\n";
-    out += &head("VPN,Location,Average ping ms,Lost %,Download Mbps,Upload Mbps,Speed tests");
+    out += &head("VPN,Location,Protocol,Network,Average ping ms,Lost %,Download Mbps,Upload Mbps,Speed tests");
     for r in vpnlog::rows() {
         out += &row(&r);
     }

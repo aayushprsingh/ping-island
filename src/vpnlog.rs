@@ -9,10 +9,19 @@ const FULL: u32 = 43_200; // pings kept per place (a day's worth); then old ones
 const ENOUGH: u32 = 100; // pings before a place is ranked
 const SAVE_EVERY_S: u64 = 60;
 
+/// What's compared: a location, over one protocol and one network (each can make
+/// the same location better or worse).
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct At {
+    pub vpn: String,
+    pub name: String,  // "London, GB"
+    pub proto: String, // "OpenVPN", empty if unknown
+    pub net: String,   // Wi-Fi name, or "Ethernet"; empty if unknown
+}
+
 #[derive(Clone, Default, PartialEq, Debug)]
 struct Place {
-    vpn: String,
-    name: String, // "London, GB"
+    at: At,
     sum: u64,
     ok: u32,
     lost: u32,
@@ -51,7 +60,7 @@ static LOG: Mutex<Log> = Mutex::new(Log { since: 0, last: 0, days: Vec::new(), p
 /// Pings since the location was last looked up. They're only counted once the next
 /// lookup says it's still the same place, so a switch never mixes two places.
 struct Pending {
-    at: Option<(String, String)>, // VPN, place
+    at: Option<At>,
     sum: u64,
     ok: u32,
     lost: u32,
@@ -110,11 +119,11 @@ pub fn moved() {
 }
 
 /// A lookup says the VPN is at this place.
-pub fn seen_at(vpn: &str, place: &str) {
-    let at = Some((vpn.to_string(), place.to_string()));
+pub fn seen_at(at: At) {
+    let at = Some(at);
     let was = std::mem::replace(&mut *PENDING.lock().unwrap(), Pending { at: at.clone(), sum: 0, ok: 0, lost: 0 });
     let mut log = LOG.lock().unwrap();
-    let p = place_mut(&mut log, vpn, place);
+    let p = place_mut(&mut log, at.as_ref().unwrap());
     p.last = outage::now();
     if was.at == at {
         p.sum += was.sum;
@@ -129,20 +138,24 @@ pub fn seen_at(vpn: &str, place: &str) {
 
 /// A finished speed test (bits per second).
 pub fn speed(down: f64, up: f64) {
-    let Some((vpn, place)) = PENDING.lock().unwrap().at.clone() else { return };
+    let Some(at) = PENDING.lock().unwrap().at.clone() else { return };
     let mut log = LOG.lock().unwrap();
-    let p = place_mut(&mut log, &vpn, &place);
+    let p = place_mut(&mut log, &at);
     p.down += down;
     p.up += up;
     p.tests += 1;
     write(&mut log);
 }
 
-fn place_mut<'a>(log: &'a mut Log, vpn: &str, name: &str) -> &'a mut Place {
-    let i = log.places.iter().position(|p| p.vpn == vpn && p.name == name).unwrap_or_else(|| {
-        log.places.push(Place { vpn: vpn.into(), name: name.into(), ..Place::default() });
+fn place_mut<'a>(log: &'a mut Log, at: &At) -> &'a mut Place {
+    // One saved before the protocol and network were noted becomes this one.
+    let old = |p: &Place| p.at.vpn == at.vpn && p.at.name == at.name && p.at.proto.is_empty() && p.at.net.is_empty();
+    let found = log.places.iter().position(|p| p.at == *at).or_else(|| log.places.iter().position(old));
+    let i = found.unwrap_or_else(|| {
+        log.places.push(Place::default());
         log.places.len() - 1
     });
+    log.places[i].at = at.clone();
     &mut log.places[i]
 }
 
@@ -194,17 +207,18 @@ pub fn card(n: usize) -> (String, String) {
         let known = list.iter().filter(|p| p.score().is_some()).count();
         return match known {
             0 => ("Nothing to compare yet".into(), "Use a VPN location for a few minutes and it appears here".into()),
-            1 => (format!("Only {} so far", list[0].name), "Switch to another location in your VPN to compare".into()),
-            n => (format!("Best of {n}: {}", list[0].name), "Judged by ping and lost pings, while you use each one".into()),
+            1 => (format!("Only {} so far", list[0].at.name), "Switch to another location in your VPN to compare".into()),
+            n => (format!("Best of {n}: {}", [&list[0].at.name, &list[0].at.proto, &list[0].at.net].into_iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(", ")), "Judged by ping and lost pings, while you use each one".into()),
         };
     }
     let Some(p) = list.get(n - 1) else { return Default::default() };
-    let here = PENDING.lock().unwrap().at.as_ref().is_some_and(|(v, l)| *v == p.vpn && *l == p.name);
-    let when = if here { "in use now".to_string() } else { speedtest::when_text(&outage::stamp(p.last)) };
-    let title = format!("{}  \u{00B7}  {}  \u{00B7}  {when}", p.name, p.vpn);
+    let here = PENDING.lock().unwrap().at.as_ref() == Some(&p.at);
+    let when = if here { "In use now".to_string() } else { speedtest::when_text(&outage::stamp(p.last)) };
+    // "London, GB · Windscribe · OpenVPN · HomeWiFi"
+    let title = [&p.at.name, &p.at.vpn, &p.at.proto, &p.at.net].into_iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("  \u{00B7}  ");
     let mut text = match (p.score(), p.avg()) {
-        (Some(_), Some(ms)) => format!("Ping {ms} ms  \u{00B7}  {:.1}% lost", p.loss()),
-        _ => "Still measuring the ping".to_string(),
+        (Some(_), Some(ms)) => format!("{when}  \u{00B7}  ping {ms} ms  \u{00B7}  {:.1}% lost", p.loss()),
+        _ => format!("{when}  \u{00B7}  still measuring the ping"),
     };
     if p.tests > 0 {
         let n = p.tests as f64;
@@ -215,15 +229,17 @@ pub fn card(n: usize) -> (String, String) {
     (title, text)
 }
 
-/// For the report: VPN, place, ping, lost %, download, upload (Mbps), tests.
-pub fn rows() -> Vec<[String; 7]> {
+/// For the report: VPN, place, protocol, network, ping, lost %, download, upload (Mbps), tests.
+pub fn rows() -> Vec<[String; 9]> {
     ranked()
         .into_iter()
         .map(|p| {
             let speed = |v: f64| if p.tests > 0 { format!("{:.2}", v / p.tests as f64 / 1e6) } else { String::new() };
             [
-                p.vpn.clone(),
-                p.name.clone(),
+                p.at.vpn.clone(),
+                p.at.name.clone(),
+                p.at.proto.clone(),
+                p.at.net.clone(),
                 p.avg().map_or(String::new(), |a| a.to_string()),
                 format!("{:.1}", p.loss()),
                 speed(p.down),
@@ -254,7 +270,7 @@ fn text(log: &Log) -> String {
         t += &format!("day\t{day}\t{secs}\n");
     }
     for p in &log.places {
-        t += &format!("place\t{}\t{}\t{}\t{}\t{}\t{:.0}\t{:.0}\t{}\t{}\n", p.vpn, p.name, p.sum, p.ok, p.lost, p.down, p.up, p.tests, p.last);
+        t += &format!("place\t{}\t{}\t{}\t{}\t{}\t{:.0}\t{:.0}\t{}\t{}\t{}\t{}\n", p.at.vpn, p.at.name, p.sum, p.ok, p.lost, p.down, p.up, p.tests, p.last, p.at.proto, p.at.net);
     }
     t
 }
@@ -267,9 +283,13 @@ fn parse(text: &str) -> Log {
         match (f[0], f.len()) {
             ("session", 3) => (log.since, log.last) = (n(1), n(2)),
             ("day", 3) => log.days.push((f[1].into(), n(2))),
-            ("place", 10) => log.places.push(Place {
-                vpn: f[1].into(),
-                name: f[2].into(),
+            ("place", 10 | 12) => log.places.push(Place {
+                at: At {
+                    vpn: f[1].into(),
+                    name: f[2].into(),
+                    proto: f.get(10).copied().unwrap_or_default().into(),
+                    net: f.get(11).copied().unwrap_or_default().into(),
+                },
                 sum: n(3),
                 ok: n(4) as u32,
                 lost: n(5) as u32,
@@ -307,9 +327,22 @@ mod tests {
         assert_eq!((l.since, l.days.clone()), (5000, vec![("2026-12-26".to_string(), 110)]));
     }
 
+    fn at(proto: &str) -> At {
+        At { vpn: "W".into(), name: "London, GB".into(), proto: proto.into(), net: "Home".into() }
+    }
+
+    #[test]
+    fn each_protocol_apart_and_old_lines_kept() {
+        let mut l = parse("place\tW\tLondon, GB\t500\t5\t0\t0\t0\t0\t9\n");
+        assert_eq!(place_mut(&mut l, &at("OpenVPN")).ok, 5); // the old line is taken over
+        assert_eq!(place_mut(&mut l, &at("WireGuard")).ok, 0);
+        assert_eq!(place_mut(&mut l, &at("OpenVPN")).ok, 5);
+        assert_eq!(l.places.len(), 2);
+    }
+
     #[test]
     fn file_and_score() {
-        let p = |sum, ok, lost| Place { vpn: "W".into(), name: "London, GB".into(), sum, ok, lost, down: 2e7, up: 1e7, tests: 1, last: 9 };
+        let p = |sum, ok, lost| Place { at: at("OpenVPN"), sum, ok, lost, down: 2e7, up: 1e7, tests: 1, last: 9 };
         let l = Log { since: 5, last: 6, days: vec![("2026-12-26".into(), 7)], places: vec![p(20_000, 200, 0)], saved: 0 };
         let back = parse(&text(&l));
         assert_eq!((back.since, back.last, &back.days, &back.places), (5, 6, &l.days, &l.places));
