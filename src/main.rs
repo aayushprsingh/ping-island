@@ -6,6 +6,7 @@
 
 mod apps;
 mod lan;
+mod leak;
 mod outage;
 mod settings;
 mod speedtest;
@@ -538,6 +539,16 @@ fn clean_vpn_name(name: &str) -> String {
     if out.is_empty() { name.to_string() } else { out }
 }
 
+/// Whether an adapter is the VPN's: the settings' name if given, else a VPN-like one.
+unsafe fn vpn_hit(a: &IP_ADAPTER_ADDRESSES_LH, needle: &str) -> bool {
+    let name = format!("{} {}", wstr(a.FriendlyName), wstr(a.Description)).to_lowercase();
+    if needle.is_empty() {
+        a.IfType == 23 /* PPP */ || a.IfType == 53 /* virtual */ || VPN_WORDS.iter().any(|w| name.contains(w))
+    } else {
+        name.contains(needle)
+    }
+}
+
 /// Returns the connected VPN adapter, if any.
 fn detect_vpn(matcher: &str) -> Option<Vpn> {
     let needle = matcher.trim().to_lowercase();
@@ -562,12 +573,7 @@ fn detect_vpn(matcher: &str) -> Option<Vpn> {
             {
                 let (friendly, desc) = unsafe { (wstr(a.FriendlyName), wstr(a.Description)) };
                 let name = format!("{friendly} {desc}").to_lowercase();
-                let hit = if needle.is_empty() {
-                    a.IfType == 23 /* PPP */ || a.IfType == 53 /* virtual */ || VPN_WORDS.iter().any(|w| name.contains(w))
-                } else {
-                    name.contains(&needle)
-                };
-                if hit {
+                if unsafe { vpn_hit(a, &needle) } {
                     let mut protocol = PROTOCOLS.iter().find(|(k, _)| name.contains(k)).map(|(_, p)| *p);
                     if protocol.is_none() && a.IfType == 23 {
                         protocol = Some("Windows VPN"); // built-in VPN (PPP)
@@ -2338,6 +2344,7 @@ fn main() {
         std::thread::spawn(traffic_loop);
         std::thread::spawn(dns_loop);
     std::thread::spawn(apps::apps_loop);
+    std::thread::spawn(leak::leak_loop);
         if restarted {
             settings::open_at(4); // back where the button was, showing it's on
         }

@@ -89,6 +89,8 @@ const ROWS: &[Row] = &[
     Row { page: 3, title: "Test alert", desc: "Send a sample notification now", ctl: Ctl::Button("Send test") },
     Row { page: 2, title: "VPN adapter", desc: "Empty finds it automatically", ctl: Ctl::Text(1) },
     Row { page: 2, title: "Found now", desc: "", ctl: Ctl::Info(0) },
+    Row { page: 2, title: "", desc: "", ctl: Ctl::Info(17) },
+    Row { page: 2, title: "Leak log", desc: "Each app that skipped the VPN", ctl: Ctl::Button("Open leak log") },
     Row { page: 4, title: "Since the PC started", desc: "", ctl: Ctl::Info(1) },
     Row { page: 4, title: "Today", desc: "", ctl: Ctl::Info(2) },
     Row { page: 4, title: "This month", desc: "", ctl: Ctl::Info(3) },
@@ -371,6 +373,7 @@ fn info_title(i: usize) -> String {
         11..=14 => return outage_at(i - 11).map(|e| outage::title(&e)).unwrap_or_default(),
         15 if apps::exact() => return "Apps now  \u{00B7}  speed, and total since the widget started".into(),
         15 => return "Apps online now (open connections)".into(),
+        17 => return leak::summary().0,
         _ => {}
     }
     let results = speedtest::RESULTS.lock().unwrap();
@@ -385,6 +388,7 @@ fn info_text(i: usize) -> String {
     match i {
         10 => return outage::summary().1,
         15 => return apps::summary(),
+        17 => return leak::summary().1,
         16 => return "On: running as administrator until the widget restarts".into(),
         11..=14 => return outage_at(i - 11).map(|e| e.detail).unwrap_or_default(),
         _ => {}
@@ -570,6 +574,10 @@ fn button_at(page: usize, x: f32, y: f32) -> Option<usize> {
 
 /// What a button does.
 fn press(label: &str) {
+    if label == "Open leak log" {
+        leak::open_log();
+        return;
+    }
     if label == "Open log" {
         outage::open_log();
         return;

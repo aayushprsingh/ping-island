@@ -53,10 +53,10 @@ fn wanted() -> bool {
 }
 
 /// One open connection: its row in the form the statistics calls want.
-struct Conn {
-    pid: u32,
-    v6: bool,
-    row: [u32; 13], // MIB_TCPROW_LH (5 words) or MIB_TCP6ROW (13 words)
+pub struct Conn {
+    pub pid: u32,
+    pub v6: bool,
+    pub row: [u32; 13], // MIB_TCPROW_LH (5 words) or MIB_TCP6ROW (13 words)
 }
 
 pub fn apps_loop() {
@@ -155,7 +155,7 @@ fn slot<'a>(apps: &'a mut HashMap<String, App>, name: &str) -> &'a mut App {
 }
 
 /// Open TCP connections to somewhere other than this PC.
-fn connections() -> Vec<Conn> {
+pub fn connections() -> Vec<Conn> {
     let mut list = Vec::new();
     for af in [2u32, 23] {
         let (row_size, remote_at, state_at, pid_at) = if af == 2 { (24usize, 12usize, 0usize, 20usize) } else { (56, 24, 48, 52) };
@@ -244,7 +244,7 @@ pub fn restart_as_admin() -> bool {
 }
 
 /// The program's file, if Windows lets us see it.
-unsafe fn exe_path(pid: u32) -> Option<String> {
+pub unsafe fn exe_path(pid: u32) -> Option<String> {
     let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
     if h.is_null() {
         return None;
@@ -256,7 +256,7 @@ unsafe fn exe_path(pid: u32) -> Option<String> {
     ok.then(|| String::from_utf16_lossy(&path[..len as usize]))
 }
 /// "Google Chrome" from the program's own description, else its file name.
-fn display_name(path: &str) -> String {
+pub fn display_name(path: &str) -> String {
     let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     unsafe {
         let wpath = wide(path);
