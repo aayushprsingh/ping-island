@@ -161,6 +161,7 @@ struct Config {
     alert_dns: bool,     // notify when DNS stops / starts working
     alert_weak: bool,    // notify when the Wi-Fi signal stays weak
     alert_router: bool,  // notify when the router stops / starts answering
+    alert_daily: bool,   // a summary card of yesterday when a new day starts
     graph_view: u32,     // island graph: 0 = ping + traffic, 1 = ping, 2 = traffic, 3 = apps (click the graph to switch)
     position: u32,       // where the bar sits: see POSITIONS
     screen: u32,         // which screen: 0 = the main one, n = screen n from the left (see work_area)
@@ -176,7 +177,7 @@ struct Config {
 }
 
 static CONFIG: Mutex<Config> =
-    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, alert_weak: true, alert_router: true, graph_view: 0, position: 0, screen: 0, accent: 0, see_through: 8, theme: 0, speed_single: false, speed_quick: false, kill_switch: false, tooltips: true, open_click: false, ks_allow: Vec::new() });
+    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, alert_weak: true, alert_router: true, alert_daily: true, graph_view: 0, position: 0, screen: 0, accent: 0, see_through: 8, theme: 0, speed_single: false, speed_quick: false, kill_switch: false, tooltips: true, open_click: false, ks_allow: Vec::new() });
 static TRAFFIC: Mutex<VecDeque<(Instant, u64, u64)>> = Mutex::new(VecDeque::new()); // (when, up B/s, down B/s), every second
 static DNS_DOWN: AtomicBool = AtomicBool::new(false); // lookups failing while the ping works
 static PING_THREAD: OnceLock<std::thread::Thread> = OnceLock::new(); // woken early when settings change
@@ -462,6 +463,7 @@ fn load_config() {
                 "alert_dns" => cfg.alert_dns = v == "1",
                 "alert_weak" => cfg.alert_weak = v == "1",
                 "alert_router" => cfg.alert_router = v == "1",
+                "alert_daily" => cfg.alert_daily = v == "1",
                 "graph_view" => cfg.graph_view = v.parse().unwrap_or(0).min(3),
                 "position" => cfg.position = v.parse().unwrap_or(0).min(POSITIONS.len() as u32 - 1),
                 "screen" => cfg.screen = v.parse().unwrap_or(0),
@@ -503,10 +505,10 @@ fn apply_config(cfg: Config) {
 
 fn save_config(cfg: &Config) {
     let text = format!(
-        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\nalert_weak={}\nalert_router={}\ngraph_view={}\nposition={}\nscreen={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nspeed_quick={}\nkill_switch={}\ntooltips={}\nopen_click={}\nks_allow={}\n",
+        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\nalert_weak={}\nalert_router={}\nalert_daily={}\ngraph_view={}\nposition={}\nscreen={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nspeed_quick={}\nkill_switch={}\ntooltips={}\nopen_click={}\nks_allow={}\n",
         cfg.host, cfg.interval_s, cfg.warn_ms, cfg.vpn_match, cfg.graph_min, cfg.bar_traffic as u8,
         cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_windows as u8, cfg.router,
-        cfg.dns_name, cfg.alert_dns as u8, cfg.alert_weak as u8, cfg.alert_router as u8, cfg.graph_view, cfg.position, cfg.screen, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.speed_quick as u8, cfg.kill_switch as u8, cfg.tooltips as u8, cfg.open_click as u8, cfg.ks_allow.join("|")
+        cfg.dns_name, cfg.alert_dns as u8, cfg.alert_weak as u8, cfg.alert_router as u8, cfg.alert_daily as u8, cfg.graph_view, cfg.position, cfg.screen, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.speed_quick as u8, cfg.kill_switch as u8, cfg.tooltips as u8, cfg.open_click as u8, cfg.ks_allow.join("|")
     );
     let _ = std::fs::write(config_path(), text);
 }
@@ -773,6 +775,13 @@ fn traffic_loop() {
         if ticks % 60 == 0 {
             usage::save();
         }
+        // A new day: yesterday's summary card (outages, data, average ping).
+        if let Some((title, text)) = usage::take_summary() {
+            usage::save();
+            if CONFIG.lock().unwrap().alert_daily {
+                alert(title, text, VPN_ON);
+            }
+        }
         unsafe { PostMessageW(MAIN_HWND.load(Relaxed) as HWND, WM_APP_TRAFFIC, 0, 0) };
     }
 }
@@ -890,6 +899,7 @@ fn ping_loop() {
         let cfg = CONFIG.lock().unwrap().clone();
         let ms = if icmp == INVALID_HANDLE_VALUE { -1 } else { ping_once(icmp, &cfg.host, PING_TIMEOUT_MS) };
         PING_MS.store(ms, Relaxed);
+        usage::ping(ms); // for the day's average
         {
             // Keep the longest span the graph can show, so changing the setting keeps old data.
             let mut h = HISTORY.lock().unwrap();

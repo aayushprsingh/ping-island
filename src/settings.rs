@@ -102,6 +102,7 @@ const ROWS: &[Row] = &[
     Row { page: 2, title: "Leak log", desc: "Each app that skipped the VPN", ctl: Ctl::Button("Open leak log") },
     Row { page: 4, title: "Since the PC started", desc: "", ctl: Ctl::Info(1) },
     Row { page: 4, title: "Today", desc: "", ctl: Ctl::Info(2) },
+    Row { page: 4, title: "Daily summary", desc: "A card of yesterday's outages, data, ping", ctl: Ctl::Toggle(11) },
     Row { page: 4, title: "This month", desc: "", ctl: Ctl::Info(3) },
     Row { page: 4, title: "", desc: "", ctl: Ctl::Info(15) },
     Row { page: 4, title: "Exact app usage", desc: "Restarts it as admin", ctl: Ctl::Button("Turn on") },
@@ -169,14 +170,14 @@ struct State {
     hover: Option<usize>, // hovered tab
     drag: Option<usize>,  // slider being dragged
     value: [u32; 4],
-    toggles: [bool; 11],
+    toggles: [bool; 12],
     edits: [HWND; 4],
     choice: [u32; CHOICES],
 }
 
 thread_local! {
     static ST: RefCell<State> = const {
-        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2, 8], toggles: [false; 11], edits: [null_mut(); 4], choice: [0; CHOICES] })
+        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2, 8], toggles: [false; 12], edits: [null_mut(); 4], choice: [0; CHOICES] })
     };
 }
 
@@ -803,6 +804,7 @@ unsafe fn apply(hwnd: HWND) {
     cfg.tooltips = toggles[8];
     cfg.alert_weak = toggles[9];
     cfg.alert_router = toggles[10];
+    cfg.alert_daily = toggles[11];
     if toggles[6] != autostart_on() {
         set_autostart(toggles[6]); // kept in Windows' startup list, not in the ini
     }
@@ -1039,7 +1041,7 @@ pub unsafe fn open() {
         s.hover = None;
         s.drag = None;
         s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min), snap(3, cfg.see_through)];
-        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch, cfg.tooltips, cfg.alert_weak, cfg.alert_router];
+        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch, cfg.tooltips, cfg.alert_weak, cfg.alert_router, cfg.alert_daily];
         s.choice = [cfg.position, cfg.accent, cfg.theme, cfg.open_click as u32, cfg.screen];
     });
 
