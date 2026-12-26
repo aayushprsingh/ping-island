@@ -10,8 +10,15 @@ use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
 // ---- Tuning ----
 const HOST: &str = "speed.cloudflare.com";
-pub const PHASE_S: f64 = 8.0; // length of the download and of the upload part
-const WARMUP_S: f64 = 1.5; // the first part of each is left out (connections speeding up)
+const FULL_S: f64 = 8.0; // length of the download and of the upload part: Full ...
+const QUICK_S: f64 = 4.0; // ... and Quick
+const WARMUP_S: f64 = 1.5; // the first part of each is left out (connections speeding up): Full ...
+const QUICK_WARMUP_S: f64 = 1.0; // ... and Quick
+
+/// Seconds each part (download, upload) runs: Quick or Full.
+pub fn phase_s(quick: bool) -> f64 {
+    if quick { QUICK_S } else { FULL_S }
+}
 const STREAMS: usize = 4; // parallel connections in Multi mode (Single uses one)
 const DOWN_REQUEST_BYTES: u64 = 25_000_000; // asked for per download request
 const UP_REQUEST_BYTES: u32 = 8_000_000; // sent per upload request
@@ -52,6 +59,7 @@ pub struct Live {
     pub vpn: String,    // VPN name, or empty
     pub error: String,
     pub single: bool, // one connection instead of several (like a single download)
+    pub quick: bool,  // shorter parts (Quick) instead of the full length
 }
 
 impl Live {
@@ -76,6 +84,7 @@ pub struct Entry {
     pub jitter_ms: Option<f64>,
     pub loss: Option<f64>,
     pub single: bool,
+    pub quick: bool,
 }
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -105,6 +114,8 @@ pub fn open() {
         return;
     }
     let vpn = VPN_NAME.lock().unwrap().as_ref().map(|v| v.name.clone()).unwrap_or_default();
+    // Read once: two config locks in one statement would wait on each other.
+    let (single, quick) = { let c = CONFIG.lock().unwrap(); (c.speed_single, c.speed_quick) };
     *LIVE.lock().unwrap() = Some(Live {
         phase: Phase::Ready,
         phase_start: Instant::now(),
@@ -120,7 +131,8 @@ pub fn open() {
         server: String::new(),
         vpn,
         error: String::new(),
-        single: CONFIG.lock().unwrap().speed_single,
+        single,
+        quick,
     });
     SCREEN.store(true, Relaxed);
     redraw();
@@ -153,6 +165,25 @@ pub fn set_single(single: bool) {
         apply_config(cfg);
     }
     redraw();
+}
+
+/// Quick / Full, picked on the ready screen; remembered for next time.
+pub fn set_quick(quick: bool) {
+    if running() {
+        return;
+    }
+    set(|l| l.quick = quick);
+    let mut cfg = CONFIG.lock().unwrap().clone();
+    if cfg.speed_quick != quick {
+        cfg.speed_quick = quick;
+        apply_config(cfg);
+    }
+    redraw();
+}
+
+/// "Quick" / "Full"
+pub fn length_name(quick: bool) -> &'static str {
+    if quick { "Quick" } else { "Full" }
 }
 
 /// "Multi" / "Single"
@@ -301,6 +332,8 @@ fn run_phase(phase: Phase) -> Result<(f64, Option<f64>), String> {
     let mut samples: Vec<(f64, u64)> = vec![(0.0, 0)];
     let mut warm: Option<(f64, u64)> = None;
     let streams = if LIVE.lock().unwrap().as_ref().is_some_and(|l| l.single) { 1 } else { STREAMS };
+    let quick = LIVE.lock().unwrap().as_ref().is_some_and(|l| l.quick);
+    let (length, warmup) = if quick { (QUICK_S, QUICK_WARMUP_S) } else { (FULL_S, WARMUP_S) };
 
     std::thread::scope(|s| {
         for _ in 0..streams {
@@ -335,7 +368,7 @@ fn run_phase(phase: Phase) -> Result<(f64, Option<f64>), String> {
             let t = start.elapsed().as_secs_f64();
             let b = BYTES.load(Relaxed);
             samples.push((t, b));
-            if warm.is_none() && t >= WARMUP_S {
+            if warm.is_none() && t >= warmup {
                 warm = Some((t, b));
             }
             // Live speed over the last second.
@@ -345,7 +378,7 @@ fn run_phase(phase: Phase) -> Result<(f64, Option<f64>), String> {
                 set(|l| l.now_bps = bps);
             }
             redraw();
-            if t >= PHASE_S || CANCEL.load(Relaxed) {
+            if t >= length || CANCEL.load(Relaxed) {
                 break;
             }
         }
@@ -591,7 +624,8 @@ pub fn entry_title(e: &Entry) -> String {
     if !e.vpn.is_empty() {
         s += &format!("  \u{00B7}  via {}", e.vpn);
     }
-    s + "  \u{00B7}  " + mode_name(e.single)
+    let s = s + "  \u{00B7}  " + mode_name(e.single);
+    if e.quick { s + "  \u{00B7}  Quick" } else { s }
 }
 
 /// Card text in settings: "↓ 94.3  ↑ 18.2 Mbps · ping 23 ms (loaded 180/95) · jitter 4 ms · loss 0%"
@@ -641,6 +675,7 @@ pub fn load() {
                 jitter_ms: f.get(8).and_then(|s| opt(s)),
                 loss: f.get(9).and_then(|s| opt(s)),
                 single: f.get(10) == Some(&"single"), // older results were all Multi
+                quick: f.get(11) == Some(&"quick"), // ... and Full
             })
         })
         .collect();
@@ -662,6 +697,7 @@ fn save_result(l: &Live) {
         jitter_ms: l.jitter_ms,
         loss: l.loss(),
         single: l.single,
+        quick: l.quick,
     };
     let mut list = RESULTS.lock().unwrap();
     list.insert(0, entry);
@@ -671,8 +707,8 @@ fn save_result(l: &Live) {
         .iter()
         .map(|e| {
             format!(
-                "{}\t{:.0}\t{:.0}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-                e.when, e.down, e.up, e.idle_ms, n(e.load_down_ms), n(e.load_up_ms), e.server, e.vpn, n(e.jitter_ms), n(e.loss), if e.single { "single" } else { "multi" }
+                "{}\t{:.0}\t{:.0}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                e.when, e.down, e.up, e.idle_ms, n(e.load_down_ms), n(e.load_up_ms), e.server, e.vpn, n(e.jitter_ms), n(e.loss), if e.single { "single" } else { "multi" }, if e.quick { "quick" } else { "full" }
             )
         })
         .collect();

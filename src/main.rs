@@ -165,6 +165,7 @@ struct Config {
     see_through: u32,    // % the glass lets the desktop show through
     theme: u32,          // index into THEMES
     speed_single: bool,  // speed test over one connection instead of several
+    speed_quick: bool,   // shorter speed test (Quick) instead of Full
     kill_switch: bool,   // only the VPN may reach the internet (needs administrator)
     tooltips: bool,      // describe island items when the pointer rests on them
     open_click: bool,    // the bar opens the island when clicked, not when hovered
@@ -172,7 +173,7 @@ struct Config {
 }
 
 static CONFIG: Mutex<Config> =
-    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, graph_view: 0, position: 0, accent: 0, see_through: 8, theme: 0, speed_single: false, kill_switch: false, tooltips: true, open_click: false, ks_allow: Vec::new() });
+    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, graph_view: 0, position: 0, accent: 0, see_through: 8, theme: 0, speed_single: false, speed_quick: false, kill_switch: false, tooltips: true, open_click: false, ks_allow: Vec::new() });
 static TRAFFIC: Mutex<VecDeque<(Instant, u64, u64)>> = Mutex::new(VecDeque::new()); // (when, up B/s, down B/s), every second
 static DNS_DOWN: AtomicBool = AtomicBool::new(false); // lookups failing while the ping works
 static PING_THREAD: OnceLock<std::thread::Thread> = OnceLock::new(); // woken early when settings change
@@ -252,7 +253,7 @@ static SPEED_BUTTON: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // Start / Stop / C
 static SPEED_CLOSE: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // Cancel next to Start (before a test)
 static APPS_SCROLL: AtomicU32 = AtomicU32::new(0); // first app shown in the island's apps view (mouse wheel)
 const APPS_ROWS: usize = 3; // apps shown at once
-static SPEED_MODES: Mutex<[[f32; 4]; 2]> = Mutex::new([[0.0; 4]; 2]); // Multi / Single (before a test)
+static SPEED_MODES: Mutex<[[f32; 4]; 4]> = Mutex::new([[0.0; 4]; 4]); // Multi / Single / Quick / Full (before a test)
 static HOT: AtomicU32 = AtomicU32::new(0); // which of those the pointer is on (to redraw on change)
 
 fn inside(r: [f32; 4], p: (f32, f32)) -> bool {
@@ -462,6 +463,7 @@ fn load_config() {
                 "see_through" => cfg.see_through = v.parse().unwrap_or(8).min(SEE_THROUGH_MAX),
                 "theme" => cfg.theme = v.parse().unwrap_or(0).min(THEMES.len() as u32 - 1),
                 "speed_single" => cfg.speed_single = v == "1",
+                "speed_quick" => cfg.speed_quick = v == "1",
                 "kill_switch" => cfg.kill_switch = v == "1",
                 "tooltips" => cfg.tooltips = v == "1",
                 "open_click" => cfg.open_click = v == "1",
@@ -495,10 +497,10 @@ fn apply_config(cfg: Config) {
 
 fn save_config(cfg: &Config) {
     let text = format!(
-        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\ngraph_view={}\nposition={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nkill_switch={}\ntooltips={}\nopen_click={}\nks_allow={}\n",
+        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\ngraph_view={}\nposition={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nspeed_quick={}\nkill_switch={}\ntooltips={}\nopen_click={}\nks_allow={}\n",
         cfg.host, cfg.interval_s, cfg.warn_ms, cfg.vpn_match, cfg.graph_min, cfg.bar_traffic as u8,
         cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_windows as u8, cfg.router,
-        cfg.dns_name, cfg.alert_dns as u8, cfg.graph_view, cfg.position, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.kill_switch as u8, cfg.tooltips as u8, cfg.open_click as u8, cfg.ks_allow.join("|")
+        cfg.dns_name, cfg.alert_dns as u8, cfg.graph_view, cfg.position, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.speed_quick as u8, cfg.kill_switch as u8, cfg.tooltips as u8, cfg.open_click as u8, cfg.ks_allow.join("|")
     );
     let _ = std::fs::write(config_path(), text);
 }
@@ -1345,7 +1347,7 @@ unsafe fn draw_speed(g: &Gfx, w: f32, a: f32) {
     let title_w = g.text_width("Speed test", res.small_bold) + 4.0 * k;
     g.text("Speed test", res.small_bold, pad, hy, title_w, hh, argb(TEXT, a), 0);
     let server = match (l.phase, l.server.is_empty()) {
-        (_, false) => format!("{}  \u{00B7}  {}", l.server, speedtest::mode_name(l.single)),
+        (_, false) => format!("{}  \u{00B7}  {}  \u{00B7}  {}", l.server, speedtest::mode_name(l.single), speedtest::length_name(l.quick)),
         (Phase::Ready, true) => "Cloudflare".to_string(),
         (Phase::Ping, true) => "finding server\u{2026}".to_string(),
         _ => format!("server ?  \u{00B7}  {}", speedtest::mode_name(l.single)),
@@ -1392,34 +1394,36 @@ unsafe fn draw_speed(g: &Gfx, w: f32, a: f32) {
     let (sy, sh) = (142.0 * k, 14.0 * k);
     if l.phase == Phase::Ready {
         // Like speedtest.net: Multi (several connections, the line's full speed) or
-        // Single (one connection, like one download).
-        let label = "Connections";
-        let lw = g.text_width(label, res.small) + 4.0 * k;
-        let seg_w: Vec<f32> = [false, true].iter().map(|&s| g.text_width(speedtest::mode_name(s), res.small_bold) + 18.0 * k).collect();
-        let (seg_h, seg_y) = (18.0 * k, sy - 2.0 * k);
-        let total = lw + 8.0 * k + seg_w[0] + seg_w[1];
+        // Single (one connection, like one download); and Quick or Full length.
+        let names = [speedtest::mode_name(false), speedtest::mode_name(true), speedtest::length_name(true), speedtest::length_name(false)];
+        let on_now = [!l.single, l.single, l.quick, !l.quick];
+        let seg_w: Vec<f32> = names.iter().map(|n| g.text_width(n, res.small_bold) + 18.0 * k).collect();
+        let (seg_h, seg_y, between) = (18.0 * k, sy - 2.0 * k, 12.0 * k);
+        let total: f32 = seg_w.iter().sum::<f32>() + between;
         let mut x = (w - total) / 2.0;
-        g.text(label, res.small, x, sy, lw, sh, argb(MUTED, a), 0);
-        x += lw + 8.0 * k;
-        g.fill_round(x, seg_y, seg_w[0] + seg_w[1], seg_h, seg_h / 2.0, argb(0xFFFFFF, 0.08 * a));
-        let mut rects = [[0.0f32; 4]; 2];
-        for (n, single) in [false, true].into_iter().enumerate() {
-            let r = [x, seg_y, seg_w[n], seg_h];
-            let on = l.single == single;
-            if on {
-                g.fill_round(r[0], r[1], r[2], r[3], seg_h / 2.0, argb(accent(), 0.35 * a));
-            } else if mouse_over(r) {
-                g.fill_round(r[0], r[1], r[2], r[3], seg_h / 2.0, argb(0xFFFFFF, 0.08 * a));
+        let mut rects = [[0.0f32; 4]; 4];
+        for pair in 0..2 {
+            let (a_i, b_i) = (pair * 2, pair * 2 + 1);
+            g.fill_round(x, seg_y, seg_w[a_i] + seg_w[b_i], seg_h, seg_h / 2.0, argb(0xFFFFFF, 0.08 * a));
+            for n in [a_i, b_i] {
+                let r = [x, seg_y, seg_w[n], seg_h];
+                if on_now[n] {
+                    g.fill_round(r[0], r[1], r[2], r[3], seg_h / 2.0, argb(accent(), 0.35 * a));
+                } else if mouse_over(r) {
+                    g.fill_round(r[0], r[1], r[2], r[3], seg_h / 2.0, argb(0xFFFFFF, 0.08 * a));
+                }
+                g.text(names[n], res.small_bold, r[0], r[1], r[2], r[3], argb(if on_now[n] { TEXT } else { MUTED }, a), 1);
+                rects[n] = r;
+                x += seg_w[n];
             }
-            g.text(speedtest::mode_name(single), res.small_bold, r[0], r[1], r[2], r[3], argb(if on { TEXT } else { MUTED }, a), 1);
-            rects[n] = r;
-            x += seg_w[n];
+            x += between;
         }
         *SPEED_MODES.lock().unwrap() = rects;
-    tip(rects[0], "Several connections at once, like most speed tests");
-    tip(rects[1], "One connection, like a single download");
-    } else {
-        *SPEED_MODES.lock().unwrap() = [[0.0; 4]; 2];
+        tip(rects[0], "Several connections at once, like most speed tests");
+        tip(rects[1], "One connection, like a single download");
+        tip(rects[2], format!("{:.0} s each for download and upload", speedtest::phase_s(true)));
+        tip(rects[3], format!("{:.0} s each: steadier numbers", speedtest::phase_s(false)));
+    } else {        *SPEED_MODES.lock().unwrap() = [[0.0; 4]; 4];
     }
     let mut x = (w - total) / 2.0;
     for (n, ((lb, v, color), (lw, vw))) in items.iter().zip(&sizes).enumerate() {
@@ -1463,9 +1467,9 @@ unsafe fn draw_speed(g: &Gfx, w: f32, a: f32) {
         left_edge = close[0];
     }
     *SPEED_CLOSE.lock().unwrap() = close;
-    let secs_left = (speedtest::PHASE_S - l.phase_start.elapsed().as_secs_f64()).max(0.0).ceil();
+    let secs_left = (speedtest::phase_s(l.quick) - l.phase_start.elapsed().as_secs_f64()).max(0.0).ceil();
     let (status, color) = match l.phase {
-        Phase::Ready => ("Takes about 20 s".to_string(), MUTED),
+        Phase::Ready => (format!("Takes about {:.0} s", 2.0 * speedtest::phase_s(l.quick) + 4.0), MUTED), // ping, then both parts
         Phase::Ping => ("Measuring ping\u{2026}".to_string(), MUTED),
         Phase::Download => (format!("Testing download \u{00B7} {secs_left} s"), MUTED),
         Phase::Upload => (format!("Testing upload \u{00B7} {secs_left} s"), MUTED),
@@ -2428,7 +2432,10 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 } else if inside(*SPEED_CLOSE.lock().unwrap(), p) {
                     speedtest::close();
                 } else if let Some(n) = SPEED_MODES.lock().unwrap().iter().position(|r| inside(*r, p)) {
-                    speedtest::set_single(n == 1);
+                    match n {
+                        0 | 1 => speedtest::set_single(n == 1),
+                        _ => speedtest::set_quick(n == 2),
+                    }
                 }
                 return 0;
             }
