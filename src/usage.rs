@@ -17,6 +17,13 @@ pub struct Usage {
     pub month: (u16, u16), // year, month
     pub month_down: u64,
     pub month_up: u64,
+    ping_sum: u64, // today's successful pings: sum of ms and count, for the day's average
+    ping_n: u64,
+    // The last finished day, for the daily summary card.
+    pub prev_day: (u16, u16, u16),
+    pub prev_down: u64,
+    pub prev_up: u64,
+    pub prev_ping: Option<u32>, // average ms
     boot: u64,          // when the PC started (seconds since 1970), to tell one start from the next
     counted_down: u64,  // how far into Windows' counters we have counted for that start
     counted_up: u64,
@@ -29,12 +36,19 @@ pub static USAGE: Mutex<Usage> = Mutex::new(Usage {
     month: (0, 0),
     month_down: 0,
     month_up: 0,
+    ping_sum: 0,
+    ping_n: 0,
+    prev_day: (0, 0, 0),
+    prev_down: 0,
+    prev_up: 0,
+    prev_ping: None,
     boot: 0,
     counted_down: 0,
     counted_up: 0,
 });
 pub static SINCE_START_DOWN: AtomicU64 = AtomicU64::new(0);
 pub static SINCE_START_UP: AtomicU64 = AtomicU64::new(0);
+static SUMMARY_DUE: AtomicBool = AtomicBool::new(false); // a day just ended: show its summary card
 
 fn today() -> (u16, u16, u16) {
     let mut t = unsafe { zeroed() };
@@ -50,9 +64,19 @@ fn path() -> std::path::PathBuf {
 fn roll(u: &mut Usage) {
     let d = today();
     if u.day != d {
+        if u.day.0 != 0 {
+            // The day that ended becomes "yesterday" for the summary card.
+            u.prev_day = u.day;
+            u.prev_down = u.day_down;
+            u.prev_up = u.day_up;
+            u.prev_ping = (u.ping_n > 0).then(|| (u.ping_sum / u.ping_n) as u32);
+            SUMMARY_DUE.store(true, Relaxed);
+        }
         u.day = d;
         u.day_down = 0;
         u.day_up = 0;
+        u.ping_sum = 0;
+        u.ping_n = 0;
     }
     if u.month != (d.0, d.1) {
         u.month = (d.0, d.1);
@@ -75,6 +99,12 @@ pub fn load() {
                 "month" if nums.len() == 2 => u.month = (nums[0], nums[1]),
                 "month_down" => u.month_down = n,
                 "month_up" => u.month_up = n,
+                "ping_sum" => u.ping_sum = n,
+                "ping_n" => u.ping_n = n,
+                "prev_day" if nums.len() == 3 => u.prev_day = (nums[0], nums[1], nums[2]),
+                "prev_down" => u.prev_down = n,
+                "prev_up" => u.prev_up = n,
+                "prev_ping" => u.prev_ping = v.trim().parse().ok(),
                 "boot" => u.boot = n,
                 "counted_down" => u.counted_down = n,
                 "counted_up" => u.counted_up = n,
@@ -146,11 +176,60 @@ pub fn add(down_delta: u64, up_delta: u64, down: u64, up: u64) {
 pub fn save() {
     let u = USAGE.lock().unwrap();
     let text = format!(
-        "day={}-{:02}-{:02}\nday_down={}\nday_up={}\nmonth={}-{:02}\nmonth_down={}\nmonth_up={}\nboot={}\ncounted_down={}\ncounted_up={}\n",
+        "day={}-{:02}-{:02}\nday_down={}\nday_up={}\nmonth={}-{:02}\nmonth_down={}\nmonth_up={}\nping_sum={}\nping_n={}\nprev_day={}-{:02}-{:02}\nprev_down={}\nprev_up={}\nprev_ping={}\nboot={}\ncounted_down={}\ncounted_up={}\n",
         u.day.0, u.day.1, u.day.2, u.day_down, u.day_up, u.month.0, u.month.1, u.month_down, u.month_up,
-        u.boot, u.counted_down, u.counted_up
+        u.ping_sum, u.ping_n, u.prev_day.0, u.prev_day.1, u.prev_day.2, u.prev_down, u.prev_up,
+        u.prev_ping.map_or(String::new(), |p| p.to_string()), u.boot, u.counted_down, u.counted_up
     );
     let _ = std::fs::write(path(), text);
+}
+
+/// A successful ping, for today's average.
+pub fn ping(ms: i32) {
+    if ms >= 0 {
+        let mut u = USAGE.lock().unwrap();
+        roll(&mut u);
+        u.ping_sum += ms as u64;
+        u.ping_n += 1;
+    }
+}
+
+/// The summary card of the day that just ended, once: (title, text).
+/// "Yesterday" / "No outages · 1.42 GB used · avg ping 48 ms"
+pub fn take_summary() -> Option<(String, String)> {
+    if !SUMMARY_DUE.swap(false, Relaxed) {
+        return None;
+    }
+    let (date, used, ping) = {
+        let u = USAGE.lock().unwrap();
+        (u.prev_day, u.prev_down + u.prev_up, u.prev_ping)
+    };
+    let day = format!("{}-{:02}-{:02}", date.0, date.1, date.2);
+    // Outages that started that day (local time), and how long they lasted in all.
+    let now = outage::now();
+    let (count, secs) = outage::EVENTS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| outage::stamp(e.start).starts_with(&day))
+        .fold((0, 0), |(n, s), e| (n + 1, s + e.end.unwrap_or(now).saturating_sub(e.start)));
+    let outages = match count {
+        0 => "No outages".to_string(),
+        1 => format!("1 outage ({})", outage::duration(secs)),
+        n => format!("{n} outages ({})", outage::duration(secs)),
+    };
+    let mut text = format!("{outages}  \u{00B7}  {} used", size(used));
+    if let Some(p) = ping {
+        text += &format!("  \u{00B7}  avg ping {p} ms");
+    }
+    let yesterday = outage::stamp(now.saturating_sub(86400));
+    let title = if yesterday.starts_with(&day) {
+        "Yesterday".to_string()
+    } else {
+        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        format!("{} {}", MONTHS[(date.1 as usize).clamp(1, 12) - 1], date.2)
+    };
+    Some((title, text))
 }
 
 /// 820 KB, 350 MB, 1.42 GB.
