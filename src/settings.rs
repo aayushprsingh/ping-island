@@ -849,7 +849,9 @@ unsafe fn pick_app(block: bool) -> Option<String> {
     AppendMenuW(menu, MF_STRING, FILE, wide("Choose a file...").as_ptr());
     let mut pt: POINT = zeroed();
     GetCursorPos(&mut pt);
+    MENU_OPEN.store(true, Relaxed);
     let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN, pt.x, pt.y, 0, SETTINGS_HWND.load(Relaxed), null()) as usize;
+    MENU_OPEN.store(false, Relaxed);
     DestroyMenu(menu);
     match picked {
         0 => None,

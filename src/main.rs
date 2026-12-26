@@ -296,6 +296,7 @@ static TIP_SHOWN: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 fn tip(r: [f32; 4], text: impl Into<String>) {
     TIPS.lock().unwrap().push((r, text.into()));
 }
+static MENU_OPEN: AtomicBool = AtomicBool::new(false); // a menu of ours is up: don't cover it, and keep the island open
 static CLICK_OPEN: AtomicBool = AtomicBool::new(false); // "open by click": the bar was clicked (until the pointer leaves)
 static KILL_ICON: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // the island's kill switch button: x, y, w, h
 static SPEED_ICON: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // where the gauge icon was drawn: x, y, w, h
@@ -2461,6 +2462,9 @@ unsafe fn redraw_if_hot_changed(hwnd: HWND) {
 // Close the island once the cursor has been outside its box for a moment.
 // (Checks the whole box, so the see-through rounded corners don't count as "left".)
 unsafe fn hover_check(hwnd: HWND) {
+    if MENU_OPEN.load(Relaxed) {
+        return; // the pointer is on its way to the menu
+    }
     let mut pt: POINT = zeroed();
     let mut rc: RECT = zeroed();
     GetCursorPos(&mut pt);
@@ -2498,7 +2502,7 @@ unsafe fn watch(hwnd: HWND) {
     } else if !show && visible {
         ShowWindow(hwnd, SW_HIDE);
     }
-    if show {
+    if show && !MENU_OPEN.load(Relaxed) {
         // The taskbar sometimes pushes itself above us; stay on top.
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
@@ -2597,7 +2601,10 @@ unsafe fn show_menu(hwnd: HWND) {
     let mut pt: POINT = zeroed();
     GetCursorPos(&mut pt);
     SetForegroundWindow(hwnd);
+    tip_hide(hwnd);
+    MENU_OPEN.store(true, Relaxed);
     TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
+    MENU_OPEN.store(false, Relaxed);
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
 }
