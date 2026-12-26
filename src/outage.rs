@@ -175,11 +175,11 @@ pub fn summary() -> (String, String) {
                 return None;
             }
             let total: u64 = hits.iter().map(|e| e.end.unwrap_or(t).saturating_sub(e.start)).sum();
-            let name = match k { Kind::Offline => "Down", Kind::Vpn => "VPN", Kind::Dns => "Websites", Kind::Slow => "Slow" }; // short, so all four fit
+            let name = match k { Kind::Offline => "Down", Kind::Vpn => "VPN", Kind::Dns => "Web", Kind::Slow => "Slow" }; // short, so all four fit
             Some(format!("{name} {}\u{00D7} ({})", hits.len(), duration(total)))
         })
         .collect();
-    let text = if parts.is_empty() { "No problems in the last 7 days".to_string() } else { parts.join("  \u{00B7}  ") };
+    let text = if parts.is_empty() { "No problems in the last 7 days".to_string() } else { parts.join(" \u{00B7} ") };
     ("Last 7 days".into(), text)
 }
 
