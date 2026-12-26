@@ -89,6 +89,8 @@ const ROWS: &[Row] = &[
     Row { page: 3, title: "Test alert", desc: "Send a sample notification now", ctl: Ctl::Button("Send test") },
     Row { page: 2, title: "VPN adapter", desc: "Empty finds it automatically", ctl: Ctl::Text(1) },
     Row { page: 2, title: "Found now", desc: "", ctl: Ctl::Info(0) },
+    Row { page: 2, title: "Kill switch", desc: "No internet unless the VPN is on", ctl: Ctl::Toggle(7) },
+    Row { page: 2, title: "Kill switch now", desc: "", ctl: Ctl::Info(18) },
     Row { page: 2, title: "", desc: "", ctl: Ctl::Info(17) },
     Row { page: 2, title: "Leak log", desc: "Each app that skipped the VPN", ctl: Ctl::Button("Open leak log") },
     Row { page: 4, title: "Since the PC started", desc: "", ctl: Ctl::Info(1) },
@@ -146,14 +148,14 @@ struct State {
     hover: Option<usize>, // hovered tab
     drag: Option<usize>,  // slider being dragged
     value: [u32; 4],
-    toggles: [bool; 7],
+    toggles: [bool; 8],
     edits: [HWND; 4],
     choice: [u32; CHOICES],
 }
 
 thread_local! {
     static ST: RefCell<State> = const {
-        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2, 8], toggles: [false; 7], edits: [null_mut(); 4], choice: [0; CHOICES] })
+        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2, 8], toggles: [false; 8], edits: [null_mut(); 4], choice: [0; CHOICES] })
     };
 }
 
@@ -389,6 +391,7 @@ fn info_text(i: usize) -> String {
         10 => return outage::summary().1,
         15 => return apps::summary(),
         17 => return leak::summary().1,
+        18 => return killswitch::status_text().into(),
         16 => return "On: running as administrator until the widget restarts".into(),
         11..=14 => return outage_at(i - 11).map(|e| e.detail).unwrap_or_default(),
         _ => {}
@@ -655,6 +658,7 @@ unsafe fn apply(hwnd: HWND) {
     cfg.alert_slow = toggles[3];
     cfg.alert_windows = toggles[4];
     cfg.alert_dns = toggles[5];
+    cfg.kill_switch = toggles[7];
     if toggles[6] != autostart_on() {
         set_autostart(toggles[6]); // kept in Windows' startup list, not in the ini
     }
@@ -782,6 +786,12 @@ pub unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     s.toggles[i] = !s.toggles[i];
                 });
                 apply(hwnd);
+                // The kill switch needs administrator: switching it on in a normal copy
+                // restarts the widget as administrator (Windows asks first). Said no: back off.
+                if i == 7 && ST.with(|s| s.borrow().toggles[7]) && !apps::exact() && !apps::restart_as_admin() {
+                    ST.with(|s| s.borrow_mut().toggles[7] = false);
+                    apply(hwnd);
+                }
             } else {
                 SetFocus(hwnd);
             }
@@ -876,7 +886,7 @@ pub unsafe fn open() {
         s.hover = None;
         s.drag = None;
         s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min), snap(3, cfg.see_through)];
-        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on()];
+        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch];
         s.choice = [cfg.position, cfg.accent, cfg.theme];
     });
 

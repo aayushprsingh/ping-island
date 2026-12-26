@@ -16,7 +16,7 @@ use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR, SOCKA
 const CHECK_MS: u64 = 2000;
 const KEEP: usize = 50; // apps + addresses kept in the list
 /// Programs that may go around the tunnel: the VPN apps themselves.
-const VPN_APPS: &[&str] = &["windscribe"];
+pub const VPN_APPS: &[&str] = &["windscribe"];
 
 #[derive(Clone)]
 pub struct Leak {
@@ -132,7 +132,7 @@ fn outside_addresses(needle: &str) -> Option<HashSet<IpAddr>> {
 /// Addresses with a route of their own (a /32 or /128). A VPN app adds one for its
 /// server so the tunnel itself keeps going over Wi-Fi: those are the VPN's servers.
 /// (The tunnel may be run by Windows' own driver, which no VPN app name gives away.)
-fn host_routes() -> HashSet<IpAddr> {
+pub fn host_routes() -> HashSet<IpAddr> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_TABLE2};
     let mut set = HashSet::new();
     unsafe {
@@ -186,7 +186,7 @@ fn ends(c: &apps::Conn) -> (IpAddr, IpAddr) {
 }
 
 /// The local network, this PC, or a VPN's own internal addresses: not a leak.
-fn nearby(ip: &IpAddr) -> bool {
+pub fn nearby(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.is_link_local() || v.is_multicast() || v.is_unspecified(),
         IpAddr::V6(v) => {
