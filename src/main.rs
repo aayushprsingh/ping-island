@@ -1763,7 +1763,17 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
         }
         after_x = x0 + 4.0 * (bw + gap) + 4.0 * k;
         let quality = match bars { 0 | 1 => "weak", 2 => "fair", 3 => "good", _ => "excellent" };
-        tip([x0 - 2.0 * k, chip_y, 4.0 * (bw + gap) + 3.0 * k, chip_h], format!("Wi-Fi signal: {quality} ({dbm} dBm)"));
+        // "Wi-Fi: good (-64 dBm) · 5 GHz, ch 36 · 721 Mbps", with what Windows tells.
+        let mut text = format!("Wi-Fi: {quality} ({dbm} dBm)");
+        if let Some(l) = LAN.lock().unwrap().as_ref() {
+            if let (Some(band), Some(ch)) = (l.band(), l.channel) {
+                text += &format!(" \u{00B7} {band}, ch {ch}");
+            }
+            if let Some(mbps) = l.link_mbps {
+                text += &format!(" \u{00B7} {mbps} Mbps");
+            }
+        }
+        tip([x0 - 2.0 * k, chip_y, 4.0 * (bw + gap) + 3.0 * k, chip_h], text);
     }
     if !router_text.is_empty() {
         g.text(&router_text, res.small, after_x + 4.0 * k, chip_y, router_w, chip_h, argb(router_color, a), 0);

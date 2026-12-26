@@ -26,6 +26,16 @@ pub struct Lan {
     pub name: String,       // network name, e.g. "HomeWiFi" (empty if unknown)
     pub signal: Option<i32>, // Wi-Fi signal in dBm, e.g. -64 (None for Ethernet / unknown)
     pub gateway: Option<Ipv4Addr>, // the router's address
+    pub channel: Option<u32>,      // Wi-Fi channel, e.g. 36 (None for Ethernet / unknown)
+    pub link_mbps: Option<u64>,    // the adapter's link speed (receive), e.g. 721
+}
+
+impl Lan {
+    /// The Wi-Fi band from the channel: 1-14 are 2.4 GHz, higher ones 5 GHz.
+    /// (6 GHz channels reuse low numbers; Windows doesn't tell them apart here.)
+    pub fn band(&self) -> Option<&'static str> {
+        self.channel.map(|c| if c <= 14 { "2.4 GHz" } else { "5 GHz" })
+    }
 }
 
 /// Call once on the thread that uses `current()`.
@@ -49,8 +59,8 @@ unsafe fn ipv4_gateway(a: &IP_ADAPTER_ADDRESSES_LH) -> Option<Ipv4Addr> {
 }
 
 /// The Wi-Fi or Ethernet adapter that leads to the internet (has a gateway), if any:
-/// (kind, adapter id, router address).
-fn active_adapter() -> Option<(&'static str, String, Option<Ipv4Addr>)> {
+/// (kind, adapter id, router address, receive link speed in Mbps).
+fn active_adapter() -> Option<(&'static str, String, Option<Ipv4Addr>, Option<u64>)> {
     let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     let mut size: u32 = 32 * 1024;
     for _ in 0..3 {
@@ -64,7 +74,7 @@ fn active_adapter() -> Option<(&'static str, String, Option<Ipv4Addr>)> {
         if r != 0 {
             return None;
         }
-        let mut best: Option<(&'static str, String, Option<Ipv4Addr>)> = None;
+        let mut best: Option<(&'static str, String, Option<Ipv4Addr>, Option<u64>)> = None;
         let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
         while !p.is_null() {
             let a = unsafe { &*p };
@@ -73,9 +83,11 @@ fn active_adapter() -> Option<(&'static str, String, Option<Ipv4Addr>)> {
                 let label = unsafe { format!("{} {}", wstr(a.FriendlyName), wstr(a.Description)) }.to_lowercase();
                 let is_vpn = VPN_WORDS.iter().any(|w| label.contains(w));
                 let gw = unsafe { ipv4_gateway(a) };
+                // Link speed in bits per second; all ones means unknown.
+                let link = (a.ReceiveLinkSpeed > 0 && a.ReceiveLinkSpeed != u64::MAX).then(|| a.ReceiveLinkSpeed / 1_000_000);
                 match a.IfType {
-                    71 => return Some(("Wi-Fi", guid, gw)), // Wi-Fi wins
-                    6 if !is_vpn && best.is_none() => best = Some(("Ethernet", guid, gw)),
+                    71 => return Some(("Wi-Fi", guid, gw, link)), // Wi-Fi wins
+                    6 if !is_vpn && best.is_none() => best = Some(("Ethernet", guid, gw, link)),
                     _ => {}
                 }
             }
@@ -150,7 +162,16 @@ fn network_name(adapter_guid: &str) -> Option<String> {
 /// Signal of the connected Wi-Fi in dBm. (The RSSI query is allowed without
 /// location permission, unlike the SSID / connection queries.)
 fn wifi_rssi() -> Option<i32> {
-    const OPCODE_RSSI: i32 = 0x1000_0102;
+    wifi_query(0x1000_0102).map(|v| v as i32)
+}
+
+/// Channel of the connected Wi-Fi (also allowed without location permission).
+fn wifi_channel() -> Option<u32> {
+    wifi_query(8 /* wlan_intf_opcode_channel_number */).filter(|&c| c > 0 && c < 256)
+}
+
+/// One number about the connected Wi-Fi from WlanQueryInterface.
+fn wifi_query(opcode: i32) -> Option<u32> {
     const STATE_CONNECTED: i32 = 1;
     let mut rssi = None;
     // One Wi-Fi API handle, opened once and kept (opening one each time is the slow part).
@@ -174,10 +195,10 @@ fn wifi_rssi() -> Option<i32> {
             for iface in list.iter().filter(|i| i.isState as i32 == STATE_CONNECTED) {
                 let mut size = 0u32;
                 let mut data: *mut c_void = null_mut();
-                if WlanQueryInterface(handle, &iface.InterfaceGuid, OPCODE_RSSI as _, null(), &mut size, &mut data, null_mut())
+                if WlanQueryInterface(handle, &iface.InterfaceGuid, opcode as _, null(), &mut size, &mut data, null_mut())
                     == 0
                 {
-                    rssi = Some(*(data as *const i32));
+                    rssi = Some(*(data as *const u32));
                     WlanFreeMemory(data);
                     break;
                 }
@@ -254,7 +275,7 @@ thread_local! {
 const NAME_REFRESH: Duration = Duration::from_secs(60);
 
 pub fn current() -> Option<Lan> {
-    let (kind, guid, gateway) = active_adapter()?;
+    let (kind, guid, gateway, link_mbps) = active_adapter()?;
     let mut name = NAME.with(|n| {
         let mut n = n.borrow_mut();
         if n.0 != guid || n.2.is_none_or(|t| t.elapsed() > NAME_REFRESH) {
@@ -271,6 +292,8 @@ pub fn current() -> Option<Lan> {
             c.1.clone()
         });
     }
-    let signal = if kind == "Wi-Fi" { wifi_rssi() } else { None };
-    Some(Lan { kind, name, signal, gateway })
+    let wifi = kind == "Wi-Fi";
+    let signal = if wifi { wifi_rssi() } else { None };
+    let channel = if wifi { wifi_channel() } else { None };
+    Some(Lan { kind, name, signal, gateway, channel, link_mbps })
 }
