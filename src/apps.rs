@@ -233,14 +233,41 @@ unsafe fn enable_counts(c: &Conn) {
 /// then this copy closes so the new one can take over. False if it didn't start.
 pub fn restart_as_admin() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
+    // Settings was open: the new copy opens it again on the same tab.
+    let args = match settings::open_page() {
+        Some(page) => format!("--restarted --page={page}"),
+        None => "--restarted".into(),
+    };
     let ok = unsafe {
-        ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide(&exe.display().to_string()).as_ptr(), wide("--restarted").as_ptr(), null(), SW_SHOWNORMAL)
+        ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide(&exe.display().to_string()).as_ptr(), wide(&args).as_ptr(), null(), SW_SHOWNORMAL)
     } as isize
         > 32;
     if ok {
         unsafe { PostMessageW(MAIN_HWND.load(Relaxed) as HWND, WM_CLOSE, 0, 0) };
     }
     ok
+}
+
+/// The programs with an internet connection open now, as (name, file), by name.
+/// Without Windows' own, the VPN app's (blocking or freeing those breaks things) and this one.
+pub fn online() -> Vec<(String, String)> {
+    let me = std::process::id();
+    let mut pids: Vec<u32> = connections().iter().map(|c| c.pid).filter(|&p| p != me && p != 0).collect();
+    pids.sort();
+    pids.dedup();
+    let mut files: Vec<String> = pids.into_iter().filter_map(|pid| unsafe { exe_path(pid) }).collect();
+    files.sort();
+    files.dedup();
+    let mut list: Vec<(String, String)> = files
+        .into_iter()
+        .filter(|p| {
+            let low = p.to_lowercase();
+            !low.contains("\\windows\\system32\\") && !leak::VPN_APPS.iter().any(|w| low.contains(w))
+        })
+        .map(|p| (display_name(&p), p))
+        .collect();
+    list.sort_by_key(|(name, _)| name.to_lowercase());
+    list
 }
 
 /// The program's file, if Windows lets us see it.
@@ -255,6 +282,7 @@ pub unsafe fn exe_path(pid: u32) -> Option<String> {
     CloseHandle(h);
     ok.then(|| String::from_utf16_lossy(&path[..len as usize]))
 }
+
 /// "Google Chrome" from the program's own description, else its file name.
 pub fn display_name(path: &str) -> String {
     let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();

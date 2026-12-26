@@ -10,6 +10,7 @@ mod lan;
 mod leak;
 mod outage;
 mod settings;
+mod signin;
 mod speedtest;
 mod usage;
 
@@ -174,10 +175,13 @@ struct Config {
     tooltips: bool,      // describe island items when the pointer rests on them
     open_click: bool,    // the bar opens the island when clicked, not when hovered
     ks_allow: Vec<String>, // programs the kill switch lets online without the VPN
+    ks_block: Vec<String>, // programs that never get online, VPN or not
+    ks_keep: bool,         // the kill switch goes on blocking when the widget closes
+    admin_start: String,   // the exe a sign-in task starts as administrator (see signin); empty = no task
 }
 
 static CONFIG: Mutex<Config> =
-    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, alert_weak: true, alert_router: true, alert_daily: true, graph_view: 0, position: 0, screen: 0, accent: 0, see_through: 8, theme: 0, speed_single: false, speed_quick: false, kill_switch: false, tooltips: true, open_click: false, ks_allow: Vec::new() });
+    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, alert_weak: true, alert_router: true, alert_daily: true, graph_view: 0, position: 0, screen: 0, accent: 0, see_through: 8, theme: 0, speed_single: false, speed_quick: false, kill_switch: false, tooltips: true, open_click: false, ks_allow: Vec::new(), ks_block: Vec::new(), ks_keep: false, admin_start: String::new() });
 static TRAFFIC: Mutex<VecDeque<(Instant, u64, u64)>> = Mutex::new(VecDeque::new()); // (when, up B/s, down B/s), every second
 static DNS_DOWN: AtomicBool = AtomicBool::new(false); // lookups failing while the ping works
 static PING_THREAD: OnceLock<std::thread::Thread> = OnceLock::new(); // woken early when settings change
@@ -357,6 +361,11 @@ fn want_light() -> bool {
     }
 }
 
+/// "a|b" from the ini as a list of files.
+fn path_list(v: &str) -> Vec<String> {
+    v.split('|').map(str::trim).filter(|p| !p.is_empty()).map(String::from).collect()
+}
+
 // ---- Start with Windows: an entry in the user's Run key (no admin needed) ----
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_NAME: &str = "PingWidget";
@@ -373,7 +382,7 @@ fn autostart_entry() -> Option<String> {
 }
 
 fn autostart_on() -> bool {
-    autostart_entry().is_some()
+    autostart_entry().is_some() || signin::on()
 }
 
 /// Adds or removes the Run entry. It points at this exe, quoted.
@@ -475,7 +484,10 @@ fn load_config() {
                 "kill_switch" => cfg.kill_switch = v == "1",
                 "tooltips" => cfg.tooltips = v == "1",
                 "open_click" => cfg.open_click = v == "1",
-                "ks_allow" => cfg.ks_allow = v.split('|').map(str::trim).filter(|p| !p.is_empty()).map(String::from).collect(),
+                "ks_allow" => cfg.ks_allow = path_list(v),
+                "ks_block" => cfg.ks_block = path_list(v),
+                "ks_keep" => cfg.ks_keep = v == "1",
+                "admin_start" => cfg.admin_start = v.into(),
                 _ => {}
             }
         }
@@ -505,10 +517,10 @@ fn apply_config(cfg: Config) {
 
 fn save_config(cfg: &Config) {
     let text = format!(
-        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\nalert_weak={}\nalert_router={}\nalert_daily={}\ngraph_view={}\nposition={}\nscreen={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nspeed_quick={}\nkill_switch={}\ntooltips={}\nopen_click={}\nks_allow={}\n",
+        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\nalert_weak={}\nalert_router={}\nalert_daily={}\ngraph_view={}\nposition={}\nscreen={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nspeed_quick={}\nkill_switch={}\ntooltips={}\nopen_click={}\nks_allow={}\nks_block={}\nks_keep={}\nadmin_start={}\n",
         cfg.host, cfg.interval_s, cfg.warn_ms, cfg.vpn_match, cfg.graph_min, cfg.bar_traffic as u8,
         cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_windows as u8, cfg.router,
-        cfg.dns_name, cfg.alert_dns as u8, cfg.alert_weak as u8, cfg.alert_router as u8, cfg.alert_daily as u8, cfg.graph_view, cfg.position, cfg.screen, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.speed_quick as u8, cfg.kill_switch as u8, cfg.tooltips as u8, cfg.open_click as u8, cfg.ks_allow.join("|")
+        cfg.dns_name, cfg.alert_dns as u8, cfg.alert_weak as u8, cfg.alert_router as u8, cfg.alert_daily as u8, cfg.graph_view, cfg.position, cfg.screen, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.speed_quick as u8, cfg.kill_switch as u8, cfg.tooltips as u8, cfg.open_click as u8, cfg.ks_allow.join("|"), cfg.ks_block.join("|"), cfg.ks_keep as u8, cfg.admin_start
     );
     let _ = std::fs::write(config_path(), text);
 }
@@ -1655,8 +1667,8 @@ unsafe fn draw_shield(g: &Gfx, x: f32, cy: f32, mark: ShieldMark, color: u32) {
 /// Kill switch look: (mark, colour) for the shield.
 fn kill_look() -> (ShieldMark, u32) {
     match *killswitch::STATE.lock().unwrap() {
-        killswitch::State::Active if killswitch::blocking() => (ShieldMark::Bar, BAD),
-        killswitch::State::Active => (ShieldMark::Check, VPN_ON),
+        killswitch::State::Active | killswitch::State::Kept if killswitch::blocking() => (ShieldMark::Bar, BAD),
+        killswitch::State::Active | killswitch::State::Kept => (ShieldMark::Check, VPN_ON),
         killswitch::State::Paused => (ShieldMark::Outline, SLOW),
         _ => (ShieldMark::Outline, MUTED),
     }
@@ -1783,8 +1795,9 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     draw_shield(g, ks[0] + chip_h / 2.0 - 4.5 * k, chip_y + chip_h / 2.0, ks_mark, argb(ks_color, a));
     *KILL_ICON.lock().unwrap() = ks;
     tip(ks, match *killswitch::STATE.lock().unwrap() {
-        killswitch::State::Active if killswitch::blocking() => "Kill switch is blocking: no VPN, no internet",
+        killswitch::State::Active | killswitch::State::Kept if killswitch::blocking() => "Kill switch is blocking: no VPN, no internet",
         killswitch::State::Active => "Kill switch on: only the VPN goes online",
+        killswitch::State::Kept => "Kill switch still on from before the widget closed",
         killswitch::State::Paused => "Kill switch paused until the VPN is back",
         killswitch::State::NeedsAdmin => "Kill switch needs admin \u{00B7} click to restart",
         killswitch::State::Failed => "Kill switch: Windows refused the block",
@@ -2581,7 +2594,13 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 watch(hwnd);
             }
             ID_EXIT => {
-                DestroyWindow(hwnd);
+                // The kill switch is set to outlive the widget: say so before it does.
+                let text = "The kill switch keeps blocking after the widget closes: without the VPN there is no internet.\n\nTo stop it, open Ping Widget again and turn the kill switch off, or restart the PC.\n\nExit now?";
+                if !killswitch::stays_on_exit()
+                    || MessageBoxW(hwnd, wide(text).as_ptr(), wide("Ping Widget").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
+                {
+                    DestroyWindow(hwnd);
+                }
             }
             _ => {}
         },
@@ -2623,6 +2642,10 @@ unsafe fn register_class(name: &str, proc_: WNDPROC, style: u32, bg: HBRUSH) {
 }
 
 fn main() {
+    // Started for one small job as administrator, not to show the widget.
+    if let Some(code) = signin::helper_job() {
+        std::process::exit(code);
+    }
     unsafe {
         // Only one copy at a time. Started by "Exact app usage" (as administrator):
         // the old copy is closing, so wait a few seconds for it to go.
@@ -2695,8 +2718,9 @@ fn main() {
     std::thread::spawn(apps::apps_loop);
     std::thread::spawn(leak::leak_loop);
     std::thread::spawn(killswitch::killswitch_loop);
-        if restarted {
-            settings::open_at(4); // back where the button was, showing it's on
+        // Restarted from settings: back to the same tab, showing it's on.
+        if let Some(page) = std::env::args().find_map(|a| a.strip_prefix("--page=")?.parse().ok()) {
+            settings::open_at(page);
         }
 
         let mut msg: MSG = zeroed();

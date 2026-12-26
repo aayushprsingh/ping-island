@@ -52,7 +52,8 @@ const PAGES: &[Page] = &[
     Page { name: "Speed test", icon: 0xEC4A, color: 0x3BDDE6, subtitle: "Newest first. Start one from the gauge in the island" },
     Page { name: "Outages", icon: 0xE81C, color: BAD, subtitle: "Drops and slow spells, newest first" },
     Page { name: "Appearance", icon: 0xE790, color: 0xFF7AC6, subtitle: "Colours and glass" },
-    Page { name: "Kill switch", icon: 0xEA18, color: VPN_ON, subtitle: "No internet without the VPN, except apps you allow" },
+    Page { name: "Kill switch", icon: 0xEA18, color: VPN_ON, subtitle: "No internet without the VPN" },
+    Page { name: "App access", icon: 0xE71D, color: 0x6FA8FF, subtitle: "Apps the kill switch lets through, and apps kept offline" },
 ];
 
 #[derive(Clone, Copy)]
@@ -63,6 +64,7 @@ enum Ctl {
     Info(usize),   // read-only text from info_text(): 0 = VPN found now, 1-3 = data used, 4-9 = speed tests, 10-14 = outages
     Button(&'static str), // a push button with this label (see press())
     App(usize),           // a program the kill switch lets through: index into ks_allow, with a Remove button
+    Blocked(usize),       // a program that never gets online: index into ks_block, likewise
     Chart,                // the speed test results as small bars, oldest to newest
     Choice(usize),        // one of a few options, ‹ › to step through them: index into CHOICES / State::choice
 }
@@ -125,15 +127,25 @@ const ROWS: &[Row] = &[
     Row { page: 7, title: "Light or dark", desc: "Follows Windows by default", ctl: Ctl::Choice(2) },
     Row { page: 7, title: "Accent colour", desc: "Island edge, buttons, switches", ctl: Ctl::Choice(1) },
     Row { page: 7, title: "See-through", desc: "Desktop showing through", ctl: Ctl::Slider(3) },
-    // Kill switch: the switch (its description says what it's doing), then the apps let through.
+    // Kill switch: the switch (its description says what it's doing) and how it behaves.
     Row { page: 8, title: "Kill switch", desc: "", ctl: Ctl::Toggle(7) },
-    Row { page: 8, title: "Allowed without the VPN", desc: "Every other app is protected", ctl: Ctl::Button("Add app") },
-    Row { page: 8, title: "No apps allowed", desc: "All apps are kept offline when the VPN drops", ctl: Ctl::Info(19) },
-    Row { page: 8, title: "", desc: "", ctl: Ctl::App(0) },
-    Row { page: 8, title: "", desc: "", ctl: Ctl::App(1) },
-    Row { page: 8, title: "", desc: "", ctl: Ctl::App(2) },
-    Row { page: 8, title: "", desc: "", ctl: Ctl::App(3) },
-    Row { page: 8, title: "", desc: "", ctl: Ctl::App(4) },
+    Row { page: 8, title: "Keep blocking if it closes", desc: "Until turned off or a restart", ctl: Ctl::Toggle(12) },
+    Row { page: 8, title: "Start as admin at sign-in", desc: "Needed to work after a restart", ctl: Ctl::Toggle(13) },
+    // App access: two lists, RULES_MAX apps in all (that's what fits the page).
+    Row { page: 9, title: "Allowed without the VPN", desc: "", ctl: Ctl::Button("Add app") },
+    Row { page: 9, title: "", desc: "", ctl: Ctl::App(0) },
+    Row { page: 9, title: "", desc: "", ctl: Ctl::App(1) },
+    Row { page: 9, title: "", desc: "", ctl: Ctl::App(2) },
+    Row { page: 9, title: "", desc: "", ctl: Ctl::App(3) },
+    Row { page: 9, title: "", desc: "", ctl: Ctl::App(4) },
+    Row { page: 9, title: "", desc: "", ctl: Ctl::App(5) },
+    Row { page: 9, title: "Always blocked", desc: "", ctl: Ctl::Button("Block app") },
+    Row { page: 9, title: "", desc: "", ctl: Ctl::Blocked(0) },
+    Row { page: 9, title: "", desc: "", ctl: Ctl::Blocked(1) },
+    Row { page: 9, title: "", desc: "", ctl: Ctl::Blocked(2) },
+    Row { page: 9, title: "", desc: "", ctl: Ctl::Blocked(3) },
+    Row { page: 9, title: "", desc: "", ctl: Ctl::Blocked(4) },
+    Row { page: 9, title: "", desc: "", ctl: Ctl::Blocked(5) },
 ];
 
 struct SliderDef {
@@ -170,14 +182,14 @@ struct State {
     hover: Option<usize>, // hovered tab
     drag: Option<usize>,  // slider being dragged
     value: [u32; 4],
-    toggles: [bool; 12],
+    toggles: [bool; 14],
     edits: [HWND; 4],
     choice: [u32; CHOICES],
 }
 
 thread_local! {
     static ST: RefCell<State> = const {
-        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2, 8], toggles: [false; 12], edits: [null_mut(); 4], choice: [0; CHOICES] })
+        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2, 8], toggles: [false; 14], edits: [null_mut(); 4], choice: [0; CHOICES] })
     };
 }
 
@@ -293,9 +305,9 @@ fn shown(r: &Row) -> bool {
         Ctl::Info(16) => apps::exact(),                 // on: say so ...
         Ctl::Chart => speedtest::RESULTS.lock().unwrap().len() >= 2, // a chart needs two results
         Ctl::Button("Turn on") => !apps::exact(),       // ... off: the button to turn it on
-        Ctl::Info(19) => CONFIG.lock().unwrap().ks_allow.is_empty(),
         Ctl::App(n) => n < CONFIG.lock().unwrap().ks_allow.len(),
-        Ctl::Button("Add app") => true,        _ => true,
+        Ctl::Blocked(n) => n < CONFIG.lock().unwrap().ks_block.len(),
+        _ => true,
     }
 }
 
@@ -372,12 +384,20 @@ unsafe fn draw(g: &Gfx) {
             _ => w - 290.0 * k,
         };
         let allowed = |n: usize| CONFIG.lock().unwrap().ks_allow.get(n).cloned().unwrap_or_default();
+        let blocked = |n: usize| CONFIG.lock().unwrap().ks_block.get(n).cloned().unwrap_or_default();
         let desc = match row.ctl {
             Ctl::Info(i) => info_text(i),
             Ctl::Chart => String::new(),
             Ctl::Toggle(7) => killswitch::status_text().to_string(),
             Ctl::App(n) => allowed(n),
-            Ctl::Button("Add app") if CONFIG.lock().unwrap().ks_allow.len() >= ALLOW_MAX => format!("Up to {ALLOW_MAX} apps: remove one to add another"),
+            Ctl::Blocked(n) => blocked(n),
+            Ctl::Button("Add app" | "Block app") if rules_full() => format!("Full: {RULES_MAX} apps in all"),
+            Ctl::Button("Add app") if CONFIG.lock().unwrap().ks_allow.is_empty() => "None: all are protected".into(),
+            Ctl::Button("Add app") => "All others are protected".into(),
+            Ctl::Button("Block app") if CONFIG.lock().unwrap().ks_block.is_empty() => "None: no app is kept offline".into(),
+            Ctl::Button("Block app") if killswitch::apps_blocked() => "Never online, VPN or not".into(),
+            Ctl::Button("Block app") if !apps::exact() => "Not working: needs admin".into(),
+            Ctl::Button("Block app") => "Not blocked yet".into(),
             _ => row.desc.to_string(),
         };
         let title = match row.ctl {
@@ -388,6 +408,7 @@ unsafe fn draw(g: &Gfx) {
                 format!("Last {} tests  \u{00B7}  top {} Mbps", r.len(), speedtest::mbps(top))
             }
             Ctl::App(n) => apps::display_name(&allowed(n)),
+            Ctl::Blocked(n) => apps::display_name(&blocked(n)),
             _ => row.title.to_string(),
         };
         g.text(&title, f.body, x + 18.0 * k, y + 13.0 * k, text_w, 22.0 * k, argb(TEXT, 1.0), 0);
@@ -428,7 +449,6 @@ fn info_text(i: usize) -> String {
         15 => return apps::summary(),
         17 => return leak::summary().1,
         18 => return killswitch::status_text().into(),
-        19 => return "All apps are kept offline when the VPN drops".into(),
         16 => return "On: running as administrator until the widget restarts".into(),
         11..=14 => return outage_at(i - 11).map(|e| e.detail).unwrap_or_default(),
         _ => {}
@@ -544,7 +564,7 @@ unsafe fn draw_control(g: &Gfx, j: usize, ctl: Ctl) {
             g.fill_round(x, y, w, h, 5.0 * k, argb(accent(), 1.0));
             g.text(label, f.body, x, y, w, h, argb(KNOB_ON, 1.0), 1);
         }
-        Ctl::App(_) => {
+        Ctl::App(_) | Ctl::Blocked(_) => {
             // A quieter button than the accent ones: removing isn't the main thing here.
             let (x, y, w, h) = button_rect(j);
             let (x, y, w, h) = (x * k, y * k, w * k, h * k);
@@ -659,39 +679,91 @@ fn button_at(page: usize, x: f32, y: f32) -> Option<usize> {
     })
 }
 
-const ALLOW_MAX: usize = 5; // apps the kill switch can let through (cards that fit the page)
+const RULES_MAX: usize = 6; // allowed and blocked apps in all (cards that fit the page)
 
-/// Which app row's Remove button is under a point on the current page.
-fn remove_at(page: usize, x: f32, y: f32) -> Option<usize> {
-    page_rows(page).find_map(|(j, r)| match r.ctl {
-        Ctl::App(n) => {
-            let (bx, by, bw, bh) = button_rect(j);
-            (x >= bx && x < bx + bw && y >= by && y < by + bh).then_some(n)
-        }
-        _ => None,
+fn rules_full() -> bool {
+    let c = CONFIG.lock().unwrap();
+    c.ks_allow.len() + c.ks_block.len() >= RULES_MAX
+}
+
+/// Which app row's Remove button is under a point: (on the blocked list, which one).
+fn remove_at(page: usize, x: f32, y: f32) -> Option<(bool, usize)> {
+    page_rows(page).find_map(|(j, r)| {
+        let hit = match r.ctl {
+            Ctl::App(n) => (false, n),
+            Ctl::Blocked(n) => (true, n),
+            _ => return None,
+        };
+        let (bx, by, bw, bh) = button_rect(j);
+        (x >= bx && x < bx + bw && y >= by && y < by + bh).then_some(hit)
     })
 }
 
-/// Changes the kill switch's allowed apps, saves, and lets the kill switch know.
-fn change_allowed(edit: impl FnOnce(&mut Vec<String>)) {
+/// Changes the allowed / blocked apps, saves, and lets the kill switch know.
+fn change_rules(edit: impl FnOnce(&mut Config)) {
     let mut cfg = CONFIG.lock().unwrap().clone();
-    edit(&mut cfg.ks_allow);
+    edit(&mut cfg);
     *CONFIG.lock().unwrap() = cfg.clone();
     save_config(&cfg);
     killswitch::wake();
     unsafe { refresh() };
 }
 
-/// "Add app": pick a program file, and the kill switch lets it through.
-unsafe fn add_allowed_app() {
-    use windows_sys::Win32::UI::Controls::Dialogs::*;
-    if CONFIG.lock().unwrap().ks_allow.len() >= ALLOW_MAX {
+/// "Add app" / "Block app": picks a program and puts it on that list (and off the other).
+unsafe fn add_rule(block: bool) {
+    if rules_full() {
         return;
     }
+    let Some(path) = pick_app(block) else { return };
+    change_rules(|c| {
+        c.ks_allow.retain(|p| !p.eq_ignore_ascii_case(&path));
+        c.ks_block.retain(|p| !p.eq_ignore_ascii_case(&path));
+        if block { c.ks_block.push(path) } else { c.ks_allow.push(path) }
+    });
+    // Blocking works only as administrator (Windows asks). Said no, the app stays on
+    // the list and its card says it isn't working yet.
+    if block && !apps::exact() {
+        apps::restart_as_admin();
+    }
+}
+
+/// A menu of the apps online now, and "Choose a file..." for any other.
+unsafe fn pick_app(block: bool) -> Option<String> {
+    const FILE: usize = 1000;
+    let taken = {
+        let c = CONFIG.lock().unwrap();
+        if block { c.ks_block.clone() } else { c.ks_allow.clone() }
+    };
+    let list: Vec<(String, String)> =
+        apps::online().into_iter().filter(|(_, p)| !taken.iter().any(|t| t.eq_ignore_ascii_case(p))).take(40).collect();
+    let menu = CreatePopupMenu();
+    let head = if list.is_empty() { "No other apps online now" } else { "Online now" };
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(head).as_ptr());
+    for (n, (name, path)) in list.iter().enumerate() {
+        let file = path.rsplit('\\').next().unwrap_or("");
+        let label = format!("{name}\t{file}").replace('&', "&&"); // a lone & would underline
+        AppendMenuW(menu, MF_STRING, n + 1, wide(&label).as_ptr());
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    AppendMenuW(menu, MF_STRING, FILE, wide("Choose a file...").as_ptr());
+    let mut pt: POINT = zeroed();
+    GetCursorPos(&mut pt);
+    let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN, pt.x, pt.y, 0, SETTINGS_HWND.load(Relaxed), null()) as usize;
+    DestroyMenu(menu);
+    match picked {
+        0 => None,
+        FILE => pick_file(if block { "Never let an app online" } else { "Allow an app online without the VPN" }),
+        n => list.into_iter().nth(n - 1).map(|(_, path)| path),
+    }
+}
+
+/// Picks a program's file.
+unsafe fn pick_file(title: &str) -> Option<String> {
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
     let mut file = [0u16; 1024];
     let filter = wide("Programs (*.exe)\0*.exe\0");
     let start = wide("C:\\Program Files");
-    let title = wide("Allow an app online without the VPN");
+    let title = wide(title);
     let mut ofn: OPENFILENAMEW = zeroed();
     ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
     ofn.hwndOwner = SETTINGS_HWND.load(Relaxed);
@@ -702,21 +774,38 @@ unsafe fn add_allowed_app() {
     ofn.lpstrTitle = title.as_ptr();
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if GetOpenFileNameW(&mut ofn) == 0 {
-        return; // cancelled
+        return None; // cancelled
     }
     let len = file.iter().position(|&c| c == 0).unwrap_or(file.len());
-    let path = String::from_utf16_lossy(&file[..len]);
-    change_allowed(|list| {
-        if !list.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
-            list.push(path);
-        }
-    });
+    Some(String::from_utf16_lossy(&file[..len]))
 }
 
+/// The switches about starting with Windows, just clicked: `i` is 6 (start with
+/// Windows) or 13 (start as administrator). Undone if Windows' prompt was declined.
+fn start_switch(i: usize) {
+    let on = ST.with(|s| s.borrow().toggles[i]);
+    // Start with Windows only involves the task when it's being switched off.
+    if i == 6 && (on || !signin::on()) {
+        return;
+    }
+    let ok = signin::set(on);
+    if ok && i == 6 {
+        set_autostart(false); // off altogether, not back to a normal start
+    }
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        s.toggles[13] = signin::on();
+        s.toggles[6] = autostart_on();
+    });
+}
 /// What a button does.
 fn press(label: &str) {
     if label == "Add app" {
-        unsafe { add_allowed_app() };
+        unsafe { add_rule(false) };
+        return;
+    }
+    if label == "Block app" {
+        unsafe { add_rule(true) };
         return;
     }
     if label == "Open leak log" {
@@ -805,6 +894,7 @@ unsafe fn apply(hwnd: HWND) {
     cfg.alert_weak = toggles[9];
     cfg.alert_router = toggles[10];
     cfg.alert_daily = toggles[11];
+    cfg.ks_keep = toggles[12];
     if toggles[6] != autostart_on() {
         set_autostart(toggles[6]); // kept in Windows' startup list, not in the ini
     }
@@ -907,9 +997,10 @@ pub unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 ST.with(|s| s.borrow_mut().drag = Some(i));
                 SetCapture(hwnd);
                 drag_to(hwnd, x);
-            } else if let Some(n) = remove_at(page, x, y) {
+            } else if let Some((block, n)) = remove_at(page, x, y) {
                 SetFocus(hwnd);
-                change_allowed(|list| {
+                change_rules(|c| {
+                    let list = if block { &mut c.ks_block } else { &mut c.ks_allow };
                     if n < list.len() {
                         list.remove(n);
                     }
@@ -940,10 +1031,18 @@ pub unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     let mut s = s.borrow_mut();
                     s.toggles[i] = !s.toggles[i];
                 });
+                if i == 6 || i == 13 {
+                    start_switch(i);
+                }
+                // Off, with a block an earlier copy left: lifting it needs administrator.
+                if i == 7 && !ST.with(|s| s.borrow().toggles[7]) && !killswitch::lift_kept() {
+                    ST.with(|s| s.borrow_mut().toggles[7] = true);
+                }
                 apply(hwnd);
+                killswitch::wake();
                 // The kill switch needs administrator: switching it on in a normal copy
                 // restarts the widget as administrator (Windows asks first). Said no: back off.
-                if i == 7 && ST.with(|s| s.borrow().toggles[7]) && !apps::exact() && !apps::restart_as_admin() {
+                if i == 7 && ST.with(|s| s.borrow().toggles[7]) && !apps::exact() && !killswitch::kept() && !apps::restart_as_admin() {
                     ST.with(|s| s.borrow_mut().toggles[7] = false);
                     apply(hwnd);
                 }
@@ -1014,6 +1113,11 @@ pub fn is_open() -> bool {
     !SETTINGS_HWND.load(Relaxed).is_null()
 }
 
+/// The tab settings is open on, if it's open.
+pub fn open_page() -> Option<usize> {
+    is_open().then(|| ST.with(|s| s.borrow().page))
+}
+
 /// Opens settings on a given tab.
 pub unsafe fn open_at(page: usize) {
     open();
@@ -1041,7 +1145,7 @@ pub unsafe fn open() {
         s.hover = None;
         s.drag = None;
         s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min), snap(3, cfg.see_through)];
-        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch, cfg.tooltips, cfg.alert_weak, cfg.alert_router, cfg.alert_daily];
+        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch, cfg.tooltips, cfg.alert_weak, cfg.alert_router, cfg.alert_daily, cfg.ks_keep, signin::on()];
         s.choice = [cfg.position, cfg.accent, cfg.theme, cfg.open_click as u32, cfg.screen];
     });
 

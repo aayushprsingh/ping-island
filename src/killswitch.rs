@@ -10,9 +10,17 @@
 // the programs the user allowed in settings (they may go online without the VPN);
 // the local network (router, printer, DNS on the router); this PC itself.
 //
-// Safety: the filters belong to this program's session with the filter engine
-// (a "dynamic" session): when the widget closes or crashes, Windows removes them
-// by itself, so the internet can never stay blocked by mistake.
+// Blocked apps are the opposite: they never get online, VPN or not, whether the kill
+// switch is on or off, as long as the widget runs as administrator.
+//
+// Safety: the filters normally belong to this program's session with the filter
+// engine (a "dynamic" session): when the widget closes or crashes, Windows removes
+// them by itself, so the internet can never stay blocked by mistake.
+//
+// "Keep blocking if it closes" (off unless chosen) uses filters that stay instead.
+// They are never marked persistent, so restarting the PC always clears them. The
+// next copy running as administrator takes them over, or removes them. A note next
+// to the exe (pingwidget-block.txt) says they're there, for copies that can't look.
 //
 // Needs administrator.
 
@@ -24,8 +32,12 @@ use windows_sys::Win32::NetworkManagement::IpHelper::GAA_FLAG_INCLUDE_GATEWAYS;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 
 const CHECK_MS: u64 = 1000;
+const RPC_C_AUTHN_WINNT: u32 = 10;
 /// Our group of filters in the filter engine.
 const SUBLAYER: GUID = GUID::from_u128(0x7c1f5a2e_3b6d_4e8f_9a10_5d2c8e4b7f31);
+/// ... and the group for filters that stay when the widget closes.
+const SUBLAYER_KEPT: GUID = GUID::from_u128(0x7c1f5a2e_3b6d_4e8f_9a10_5d2c8e4b7f32);
+const ALREADY_EXISTS: u32 = 0x80320009;
 const LAYERS_V4: [GUID; 2] = [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4];
 const LAYERS_V6: [GUID; 2] = [FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6];
 /// Where VPN apps live, looked in even before one is seen running.
@@ -53,6 +65,7 @@ pub enum State {
     Failed,     // Windows refused the filters
     Active,     // blocking everything outside the VPN
     Paused,     // "Allow internet" was clicked: open until the VPN is back
+    Kept,       // an earlier copy's block is still in place, and this one isn't administrator
 }
 pub static STATE: Mutex<State> = Mutex::new(State::Off);
 /// "Allow internet" on the alert: lift the block until the VPN is back.
@@ -61,6 +74,8 @@ static PAUSED: AtomicBool = AtomicBool::new(false);
 static WAKE: AtomicBool = AtomicBool::new(false);
 /// The VPN is up (as the kill switch last saw it).
 static VPN_UP: AtomicBool = AtomicBool::new(false);
+/// The blocked apps' filters are in place.
+static APPS_BLOCKED: AtomicBool = AtomicBool::new(false);
 
 /// The kill switch is in force (blocking, or ready to block the moment the VPN drops).
 pub fn active() -> bool {
@@ -68,7 +83,15 @@ pub fn active() -> bool {
 }
 /// The kill switch is keeping the internet out right now: in force with no VPN.
 pub fn blocking() -> bool {
-    active() && !VPN_UP.load(Relaxed)
+    matches!(*STATE.lock().unwrap(), State::Active | State::Kept) && !VPN_UP.load(Relaxed)
+}
+/// The apps on the blocked list really are blocked now.
+pub fn apps_blocked() -> bool {
+    APPS_BLOCKED.load(Relaxed)
+}
+/// The block will stay when the widget closes now.
+pub fn stays_on_exit() -> bool {
+    active() && CONFIG.lock().unwrap().ks_keep
 }
 /// Look again now (the allowed apps changed).
 pub fn wake() {
@@ -83,7 +106,7 @@ pub fn allow_anyway() {
 
 /// The island's shield was clicked: ask first, on a card with the button that does it.
 pub fn confirm() {
-    let on = CONFIG.lock().unwrap().kill_switch;
+    let on = CONFIG.lock().unwrap().kill_switch || kept();
     let al = if on {
         Alert {
             title: "Turn off kill switch?".into(),
@@ -108,6 +131,10 @@ pub fn confirm() {
 /// Switches the kill switch on or off (saved). On needs administrator: a normal copy
 /// restarts as administrator (Windows asks first); said no, it stays off.
 pub fn set(on: bool) {
+    // A block left by an earlier copy: only an administrator can lift it. Said no, it stays on.
+    if !on && !lift_kept() {
+        return;
+    }
     let mut cfg = CONFIG.lock().unwrap().clone();
     cfg.kill_switch = on;
     *CONFIG.lock().unwrap() = cfg.clone();
@@ -120,6 +147,100 @@ pub fn set(on: bool) {
         settings::sync_kill_switch();
     }
     WAKE.store(true, Relaxed);
+}
+
+// ---- The block that stays when the widget closes ----
+fn note_path() -> std::path::PathBuf {
+    std::env::current_exe().unwrap_or_default().with_file_name("pingwidget-block.txt")
+}
+/// When the PC started (seconds since 1970).
+fn boot_time() -> u64 {
+    outage::now().saturating_sub(unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } / 1000)
+}
+/// There are filters that stay, as far as the note says. One from before the PC last
+/// started doesn't count: the restart cleared them.
+pub fn kept() -> bool {
+    std::fs::read_to_string(note_path())
+        .ok()
+        .and_then(|t| t.lines().next()?.trim().parse::<u64>().ok())
+        .is_some_and(|boot| boot.abs_diff(boot_time()) < 120)
+}
+fn write_note() -> bool {
+    let text = format!(
+        "{}\r\nPing Widget's kill switch is on and set to keep blocking when the widget closes.\r\nTo get the internet back: open Ping Widget and turn the kill switch off, or restart the PC.\r\n",
+        boot_time()
+    );
+    std::fs::write(note_path(), text).is_ok()
+}
+
+/// Turning off in a normal copy while an earlier copy's block is still there: lift it
+/// as administrator (Windows asks). True when there's nothing left in the way.
+pub fn lift_kept() -> bool {
+    // As administrator the loop does it.
+    apps::exact() || !kept() || signin::helper("--unblock")
+}
+
+/// Removes the filters that stay, whoever made them (needs administrator).
+pub fn remove_kept() -> bool {
+    unsafe {
+        let mut engine: HANDLE = null_mut();
+        if FwpmEngineOpen0(null(), RPC_C_AUTHN_WINNT, null(), null(), &mut engine) != 0 {
+            return false;
+        }
+        let mut ok = false;
+        if let Some(ids) = kept_filters(engine) {
+            if FwpmTransactionBegin0(engine, 0) == 0 {
+                ok = ids.iter().all(|&id| FwpmFilterDeleteById0(engine, id) == 0);
+                if ok {
+                    FwpmSubLayerDeleteByKey0(engine, &SUBLAYER_KEPT); // not there is fine too
+                    ok = FwpmTransactionCommit0(engine) == 0;
+                } else {
+                    FwpmTransactionAbort0(engine);
+                }
+            }
+        }
+        FwpmEngineClose0(engine);
+        if ok {
+            let _ = std::fs::remove_file(note_path());
+        }
+        ok
+    }
+}
+
+/// The ids of all filters in the group that stays.
+unsafe fn kept_filters(engine: HANDLE) -> Option<Vec<u64>> {
+    const BATCH: u32 = 256;
+    let mut handle: HANDLE = null_mut();
+    if FwpmFilterCreateEnumHandle0(engine, null(), &mut handle) != 0 {
+        return None;
+    }
+    let mut ids = Some(Vec::new());
+    loop {
+        let mut list: *mut *mut FWPM_FILTER0 = null_mut();
+        let mut n = 0u32;
+        if FwpmFilterEnum0(engine, handle, BATCH, &mut list, &mut n) != 0 {
+            ids = None;
+            break;
+        }
+        for i in 0..n as usize {
+            let f = &**list.add(i);
+            if same(&f.subLayerKey, &SUBLAYER_KEPT) {
+                ids.as_mut().unwrap().push(f.filterId);
+            }
+        }
+        if !list.is_null() {
+            FwpmFreeMemory0(&mut list as *mut _ as *mut *mut c_void);
+        }
+        if n < BATCH {
+            break;
+        }
+    }
+    FwpmFilterDestroyEnumHandle0(engine, handle);
+    ids
+}
+
+fn same(a: &GUID, b: &GUID) -> bool {
+    (a.data1, a.data2, a.data3, a.data4) == (b.data1, b.data2, b.data3, b.data4)
 }
 
 /// Waits for the next check, or less if something asked to look again.
@@ -145,55 +266,146 @@ fn blocked_alert() {
 /// What the filters were last built from; rebuilt when it changes.
 #[derive(PartialEq, Default)]
 struct Plan {
-    vpn: Option<u64>,       // the VPN adapter (LUID), while it's up
+    limit: bool,            // the kill switch: block everything outside the VPN
+    keep: bool,             // ... with filters that stay when the widget closes
+    vpn: Option<u64>,       // the VPN adapter (LUID); the last one seen while it's down
     servers: Vec<IpAddr>,   // the VPN's servers
     apps: Vec<String>,      // programs let through: the VPN app's, and the ones the user allowed
+    blocked: Vec<String>,   // programs that never get online
+}
+
+/// Our open session with the filter engine, and the filters made in it.
+struct Engine {
+    handle: HANDLE,
+    ids: Vec<u64>,
+    keep: bool,
+}
+
+impl Engine {
+    unsafe fn open(keep: bool) -> Option<Engine> {
+        let mut session: FWPM_SESSION0 = zeroed();
+        if !keep {
+            session.flags = FWPM_SESSION_FLAG_DYNAMIC; // removed when the widget closes
+        }
+        let mut handle: HANDLE = null_mut();
+        if FwpmEngineOpen0(null(), RPC_C_AUTHN_WINNT, null(), &session, &mut handle) != 0 {
+            return None;
+        }
+        let mut name = wide("Ping Widget kill switch");
+        let mut sub: FWPM_SUBLAYER0 = zeroed();
+        sub.subLayerKey = group(keep);
+        sub.displayData.name = name.as_mut_ptr();
+        sub.weight = 0xFFFF; // looked at first
+        let r = FwpmSubLayerAdd0(handle, &sub, null_mut());
+        // Filters an earlier copy left are taken over: the first rebuild replaces them.
+        let ids = if keep { kept_filters(handle) } else { Some(Vec::new()) };
+        match ids {
+            Some(ids) if r == 0 || r == ALREADY_EXISTS => Some(Engine { handle, ids, keep }),
+            _ => {
+                FwpmEngineClose0(handle);
+                None
+            }
+        }
+    }
+    /// Closes the session; the filters go with it, except the ones that stay.
+    unsafe fn close(self) {
+        FwpmEngineClose0(self.handle);
+    }
+}
+
+fn group(keep: bool) -> GUID {
+    if keep { SUBLAYER_KEPT } else { SUBLAYER }
+}
+
+/// Puts `plan` in force. Going between filters that stay and ones that don't, the new
+/// ones are in place before the old ones go.
+unsafe fn enforce(engine: &mut Option<Engine>, plan: &Plan) -> bool {
+    if let Some(e) = engine.as_mut().filter(|e| e.keep == plan.keep) {
+        return rebuild(e, plan);
+    }
+    let Some(mut new) = Engine::open(plan.keep) else { return false };
+    if !rebuild(&mut new, plan) {
+        new.close();
+        return false;
+    }
+    if let Some(old) = engine.replace(new) {
+        old.close();
+    }
+    true
 }
 
 pub fn killswitch_loop() {
-    let mut engine: HANDLE = null_mut();
-    let mut ids: Vec<u64> = Vec::new();
+    let mut engine: Option<Engine> = None;
     let mut plan = Plan::default();
     let mut app_dirs: HashSet<String> = VPN_DIRS.iter().map(|d| d.to_lowercase()).collect();
+    let mut last_vpn = None;
+    let mut check_kept = true; // look once for filters an earlier copy left, note or no note
     loop {
-        let want = CONFIG.lock().unwrap().kill_switch;
-        let needle = CONFIG.lock().unwrap().vpn_match.trim().to_lowercase();
+        let (want, keep, needle, allowed, blocked) = {
+            let c = CONFIG.lock().unwrap();
+            (c.kill_switch, c.ks_keep, c.vpn_match.trim().to_lowercase(), c.ks_allow.clone(), c.ks_block.clone())
+        };
         let vpn = vpn_luid(&needle);
         let was_up = VPN_UP.swap(vpn.is_some(), Relaxed);
         if vpn.is_some() {
+            last_vpn = vpn;
             PAUSED.store(false, Relaxed); // the VPN is back: the pause is over
         }
-        let paused = PAUSED.load(Relaxed);
-        if !want || !apps::exact() || paused {
-            if !engine.is_null() {
-                unsafe { FwpmEngineClose0(engine) }; // the filters go with the session
-                engine = null_mut();
-                ids.clear();
-                plan = Plan::default();
-            }
-            *STATE.lock().unwrap() = match (want, apps::exact(), paused) {
-                (false, ..) => State::Off,
-                (true, false, _) => State::NeedsAdmin,
-                _ => State::Paused,
+        if !apps::exact() {
+            *STATE.lock().unwrap() = match (kept(), want) {
+                (true, _) => State::Kept,
+                (false, true) => State::NeedsAdmin,
+                (false, false) => State::Off,
             };
-            if !want {
-                PAUSED.store(false, Relaxed);
-            }
             nap();
             continue;
         }
+        if !want {
+            PAUSED.store(false, Relaxed);
+        }
+        let limit = want && !PAUSED.load(Relaxed);
+        let idle = if want { State::Paused } else { State::Off };
         let was_active = active();
-        let mut programs = vpn_programs(&mut app_dirs);
-        programs.extend(CONFIG.lock().unwrap().ks_allow.iter().cloned());
-        programs.sort();
-        programs.dedup();
-        let next = Plan { vpn, servers: vpn_servers(), apps: programs };
-        if engine.is_null() || next != plan {
-            let ok = unsafe { rebuild(&mut engine, &mut ids, &next) };
-            *STATE.lock().unwrap() = if ok { State::Active } else { State::Failed };
-            if ok {
-                plan = next;
+        if limit || !blocked.is_empty() {
+            let mut next = Plan { limit, keep: limit && keep, blocked, ..Plan::default() };
+            if limit {
+                next.vpn = vpn.or(last_vpn);
+                next.servers = vpn_servers();
+                next.apps = vpn_programs(&mut app_dirs);
+                next.apps.extend(allowed);
+                next.apps.sort();
+                next.apps.dedup();
             }
+            if !limit {
+                *STATE.lock().unwrap() = idle;
+            }
+            if engine.is_none() || next != plan {
+                let ok = unsafe { enforce(&mut engine, &next) };
+                *STATE.lock().unwrap() = match (limit, ok) {
+                    (false, _) => idle,
+                    (true, true) => State::Active,
+                    (true, false) => State::Failed,
+                };
+                APPS_BLOCKED.store(ok && !next.blocked.is_empty(), Relaxed);
+                if ok {
+                    plan = next;
+                }
+            }
+        } else {
+            if let Some(e) = engine.take() {
+                unsafe { e.close() };
+                plan = Plan::default();
+            }
+            APPS_BLOCKED.store(false, Relaxed);
+            *STATE.lock().unwrap() = idle;
+        }
+        // Filters that stay, but aren't wanted (any more): take them out. Tried again
+        // each time round until it works. (Not while a new block couldn't be put in.)
+        let failed = *STATE.lock().unwrap() == State::Failed;
+        if engine.as_ref().is_some_and(|e| e.keep) {
+            check_kept = true; // once it's no longer wanted, even if the note was deleted
+        } else if !failed && (check_kept || kept()) {
+            check_kept = !remove_kept();
         }
         // Tell what happened: the VPN dropped while the block holds, or came back.
         if active() && was_active {
@@ -213,25 +425,11 @@ pub fn killswitch_loop() {
 /// Replaces our filters with ones for `plan`, all at once (in one transaction, so
 /// there's never a moment with no block in place, nor one with only half the
 /// exceptions).
-unsafe fn rebuild(engine: &mut HANDLE, ids: &mut Vec<u64>, plan: &Plan) -> bool {
-    if engine.is_null() {
-        let mut session: FWPM_SESSION0 = zeroed();
-        session.flags = FWPM_SESSION_FLAG_DYNAMIC; // removed when the widget closes
-        if FwpmEngineOpen0(null(), 10 /* RPC_C_AUTHN_WINNT */, null(), &session, engine) != 0 {
-            *engine = null_mut();
-            return false;
-        }
-        let mut name = wide("Ping Widget kill switch");
-        let mut sub: FWPM_SUBLAYER0 = zeroed();
-        sub.subLayerKey = SUBLAYER;
-        sub.displayData.name = name.as_mut_ptr();
-        sub.weight = 0xFFFF; // looked at first
-        let r = FwpmSubLayerAdd0(*engine, &sub, null_mut());
-        if r != 0 && r != 0x80320009 /* already there */ {
-            FwpmEngineClose0(*engine);
-            *engine = null_mut();
-            return false;
-        }
+unsafe fn rebuild(e: &mut Engine, plan: &Plan) -> bool {
+    let (engine, ids, group) = (&e.handle, &mut e.ids, group(e.keep));
+    // The note goes first: a block must never be there without it.
+    if e.keep && !write_note() {
+        return false;
     }
     if FwpmTransactionBegin0(*engine, 0) != 0 {
         return false;
@@ -243,7 +441,7 @@ unsafe fn rebuild(engine: &mut HANDLE, ids: &mut Vec<u64>, plan: &Plan) -> bool 
     let mut ok = true;
     let mut add = |layer: GUID, weight: u8, action: u32, conds: &mut [FWPM_FILTER_CONDITION0]| {
         if ok {
-            match add_filter(*engine, layer, weight, action, conds) {
+            match add_filter(*engine, group, layer, weight, action, conds) {
                 Some(id) => new_ids.push(id),
                 None => ok = false,
             }
@@ -251,11 +449,18 @@ unsafe fn rebuild(engine: &mut HANDLE, ids: &mut Vec<u64>, plan: &Plan) -> bool 
     };
     let layers = LAYERS_V4.iter().map(|&l| (l, true)).chain(LAYERS_V6.iter().map(|&l| (l, false)));
     for (layer, v4) in layers {
-        // Everything else: blocked (lowest weight, so any permit below wins).
-        add(layer, 0, FWP_ACTION_BLOCK, &mut []);
         // This PC talking to itself.
         let mut c = [cond_flags(FWP_CONDITION_FLAG_IS_LOOPBACK)];
         add(layer, 15, FWP_ACTION_PERMIT, &mut c);
+        // The apps that never get online: above every permit but the one above.
+        for path in &plan.blocked {
+            with_app(path, |c| add(layer, 14, FWP_ACTION_BLOCK, c));
+        }
+        if !plan.limit {
+            continue;
+        }
+        // Everything else: blocked (lowest weight, so any permit below wins).
+        add(layer, 0, FWP_ACTION_BLOCK, &mut []);
         // The VPN tunnel.
         if let Some(luid) = plan.vpn {
             let mut luid = luid;
@@ -264,21 +469,11 @@ unsafe fn rebuild(engine: &mut HANDLE, ids: &mut Vec<u64>, plan: &Plan) -> bool 
                 matchType: FWP_MATCH_EQUAL,
                 conditionValue: FWP_CONDITION_VALUE0 { r#type: FWP_UINT64, Anonymous: FWP_CONDITION_VALUE0_0 { uint64: &mut luid } },
             }];
-            add(layer, 14, FWP_ACTION_PERMIT, &mut c);
+            add(layer, 13, FWP_ACTION_PERMIT, &mut c);
         }
         // The VPN app's programs (so it can reconnect), and the ones the user allowed.
         for path in &plan.apps {
-            let mut blob: *mut FWP_BYTE_BLOB = null_mut();
-            if FwpmGetAppIdFromFileName0(wide(path).as_ptr(), &mut blob) != 0 || blob.is_null() {
-                continue; // the file is gone: nothing to let through
-            }
-            let mut c = [FWPM_FILTER_CONDITION0 {
-                fieldKey: FWPM_CONDITION_ALE_APP_ID,
-                matchType: FWP_MATCH_EQUAL,
-                conditionValue: FWP_CONDITION_VALUE0 { r#type: FWP_BYTE_BLOB_TYPE, Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: blob } },
-            }];
-            add(layer, 13, FWP_ACTION_PERMIT, &mut c);
-            FwpmFreeMemory0(&mut blob as *mut _ as *mut *mut c_void);
+            with_app(path, |c| add(layer, 12, FWP_ACTION_PERMIT, c));
         }
         // The local network, and the VPN's servers (the tunnel runs over those).
         if v4 {
@@ -293,7 +488,7 @@ unsafe fn rebuild(engine: &mut HANDLE, ids: &mut Vec<u64>, plan: &Plan) -> bool 
                     matchType: FWP_MATCH_EQUAL,
                     conditionValue: FWP_CONDITION_VALUE0 { r#type: FWP_V4_ADDR_MASK, Anonymous: FWP_CONDITION_VALUE0_0 { v4AddrMask: &mut m } },
                 }];
-                add(layer, 12, FWP_ACTION_PERMIT, &mut c);
+                add(layer, 11, FWP_ACTION_PERMIT, &mut c);
             }
         } else {
             let servers = plan.servers.iter().filter_map(|ip| match ip {
@@ -307,7 +502,7 @@ unsafe fn rebuild(engine: &mut HANDLE, ids: &mut Vec<u64>, plan: &Plan) -> bool 
                     matchType: FWP_MATCH_EQUAL,
                     conditionValue: FWP_CONDITION_VALUE0 { r#type: FWP_V6_ADDR_MASK, Anonymous: FWP_CONDITION_VALUE0_0 { v6AddrMask: &mut m } },
                 }];
-                add(layer, 12, FWP_ACTION_PERMIT, &mut c);
+                add(layer, 11, FWP_ACTION_PERMIT, &mut c);
             }
         }
     }
@@ -321,12 +516,26 @@ unsafe fn rebuild(engine: &mut HANDLE, ids: &mut Vec<u64>, plan: &Plan) -> bool 
     }
 }
 
-unsafe fn add_filter(engine: HANDLE, layer: GUID, weight: u8, action: u32, conds: &mut [FWPM_FILTER_CONDITION0]) -> Option<u64> {
+/// Calls `f` with the condition "this program"; not at all if its file is gone.
+unsafe fn with_app(path: &str, mut f: impl FnMut(&mut [FWPM_FILTER_CONDITION0])) {
+    let mut blob: *mut FWP_BYTE_BLOB = null_mut();
+    if FwpmGetAppIdFromFileName0(wide(path).as_ptr(), &mut blob) != 0 || blob.is_null() {
+        return;
+    }
+    f(&mut [FWPM_FILTER_CONDITION0 {
+        fieldKey: FWPM_CONDITION_ALE_APP_ID,
+        matchType: FWP_MATCH_EQUAL,
+        conditionValue: FWP_CONDITION_VALUE0 { r#type: FWP_BYTE_BLOB_TYPE, Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: blob } },
+    }]);
+    FwpmFreeMemory0(&mut blob as *mut _ as *mut *mut c_void);
+}
+
+unsafe fn add_filter(engine: HANDLE, group: GUID, layer: GUID, weight: u8, action: u32, conds: &mut [FWPM_FILTER_CONDITION0]) -> Option<u64> {
     let mut name = wide("Ping Widget kill switch");
     let mut f: FWPM_FILTER0 = zeroed();
     f.displayData.name = name.as_mut_ptr();
     f.layerKey = layer;
-    f.subLayerKey = SUBLAYER;
+    f.subLayerKey = group;
     f.weight = FWP_VALUE0 { r#type: FWP_UINT8, Anonymous: FWP_VALUE0_0 { uint8: weight } };
     f.numFilterConditions = conds.len() as u32;
     f.filterCondition = if conds.is_empty() { null_mut() } else { conds.as_mut_ptr() };
@@ -424,5 +633,6 @@ pub fn status_text() -> &'static str {
         State::Active if !VPN_UP.load(Relaxed) => "Blocking: no VPN now",
         State::Active => "On: only the VPN goes online",
         State::Paused => "Paused until VPN is back",
+        State::Kept => "On since before it closed",
     }
 }
