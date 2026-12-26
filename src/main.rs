@@ -178,7 +178,10 @@ struct Alert {
     title: String,
     text: String,
     color: u32, // BAD / SLOW for problems, GOOD for "it's fine again"
+    button: Option<&'static str>, // a button on the card (the kill switch's "Allow internet")
+    sticky: bool, // stays up until clicked or replaced, instead of going after a few seconds
 }
+static ALERT_BUTTON: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // the alert card's button, if any
 static ALERTS: Mutex<Vec<Alert>> = Mutex::new(Vec::new()); // waiting to be shown by the UI thread
 static SHOWN_ALERT: Mutex<Option<Alert>> = Mutex::new(None); // the alert card on screen
 static MODE: AtomicU32 = AtomicU32::new(0); // f32 bits: expanded shape, 0 = island, 1 = alert card
@@ -756,7 +759,10 @@ fn speed(bps: u64) -> String {
 
 /// Queues a Windows notification (shown from the tray icon by the UI thread).
 fn alert(title: String, text: String, color: u32) {
-    ALERTS.lock().unwrap().push(Alert { title, text, color });
+    push_alert(Alert { title, text, color, button: None, sticky: false });
+}
+fn push_alert(al: Alert) {
+    ALERTS.lock().unwrap().push(al);
     unsafe { PostMessageW(MAIN_HWND.load(Relaxed) as HWND, WM_APP_ALERT, 0, 0) };
 }
 
@@ -905,7 +911,7 @@ fn ping_loop() {
                 let ago = (fails - 1) as u64 * cfg.interval_s.max(1) as u64; // since the first failed ping
                 outage::begin(outage::Kind::Offline, why, ago);
             }
-            if fails >= OFFLINE_AFTER && !offline_alerted && cfg.alert_offline && !speedtest::busy_within(5) {
+            if fails >= OFFLINE_AFTER && !offline_alerted && cfg.alert_offline && !speedtest::busy_within(5) && !killswitch::blocking() {
                 let text = match router_ms {
                     r if r >= 0 => "Your router answers, so it's the internet provider or VPN.".to_string(),
                     -1 => "Your router isn't answering either. Check the Wi-Fi or router.".to_string(),
@@ -951,14 +957,14 @@ fn ping_loop() {
                     *VPN_LAST.lock().unwrap() = old.name.clone();
                     VPN_DROPPED.store(true, Relaxed);
                     outage::begin(outage::Kind::Vpn, old.name.clone(), 0);
-                    if cfg.alert_vpn {
+                    if cfg.alert_vpn && !killswitch::active() {
                         let text = "The VPN dropped. Turned it off yourself? Click the bar.";
                         alert(format!("{} disconnected", old.name), text.into(), BAD);
                     }
                 }
                 (None, Some(new)) => {
                     outage::end(outage::Kind::Vpn, None);
-                    if VPN_DROPPED.swap(false, Relaxed) && cfg.alert_vpn {
+                    if VPN_DROPPED.swap(false, Relaxed) && cfg.alert_vpn && !killswitch::active() {
                         alert(format!("{} reconnected", new.name), "The VPN is connected again.".into(), GOOD);
                     }
                 }
@@ -1498,8 +1504,21 @@ unsafe fn draw_alert(g: &Gfx, w: f32, a: f32) {
     }
     let tx = cx + r + 12.0 * k;
     let tw = w - tx - pad;
+    // A button at the bottom right, beside the text (the title keeps the full width).
+    let mut b = [0.0; 4];
+    let mut body_w = tw;
+    if let Some(label) = al.button {
+        let bh = 24.0 * k;
+        let bw = g.text_width(label, res.small_bold) + 22.0 * k;
+        b = [w - pad - bw, 38.0 * k, bw, bh];
+        let alpha = if mouse_over(b) { 0.30 } else { 0.18 };
+        g.fill_round(b[0], b[1], bw, bh, bh / 2.0, argb(0xFFFFFF, alpha * a));
+        g.text(label, res.small_bold, b[0], b[1], bw, bh, argb(TEXT, a), 1);
+        body_w = b[0] - tx - 10.0 * k;
+    }
+    *ALERT_BUTTON.lock().unwrap() = b;
     g.text(&al.title, res.alert_title, tx, 10.0 * k, tw, 22.0 * k, argb(TEXT, a), 0);
-    g.text(&al.text, res.alert_body, tx, 33.0 * k, tw, 34.0 * k, argb(0xB4B4C0, a), 3);
+    g.text(&al.text, res.alert_body, tx, 33.0 * k, body_w, 34.0 * k, argb(0xB4B4C0, a), 3);
 }
 
 fn alert_on() -> bool {
@@ -1924,13 +1943,19 @@ unsafe fn show_alert(hwnd: HWND, al: Alert) {
         n.szInfo[..b.len()].copy_from_slice(&b);
         Shell_NotifyIconW(NIM_MODIFY, &n);
     }
+    let sticky = al.sticky;
     *SHOWN_ALERT.lock().unwrap() = Some(al);
-    SetTimer(hwnd, TIMER_ALERT, ALERT_SHOW_MS, None);
+    if sticky {
+        KillTimer(hwnd, TIMER_ALERT);
+    } else {
+        SetTimer(hwnd, TIMER_ALERT, ALERT_SHOW_MS, None);
+    }
     SetTimer(hwnd, TIMER_ANIM, 15, None);
 }
 
 unsafe fn dismiss_alert(hwnd: HWND) {
     *SHOWN_ALERT.lock().unwrap() = None;
+    *ALERT_BUTTON.lock().unwrap() = [0.0; 4];
     KillTimer(hwnd, TIMER_ALERT);
     SetTimer(hwnd, TIMER_ANIM, 15, None);
 }
@@ -1940,6 +1965,8 @@ unsafe fn redraw_if_hot_changed(hwnd: HWND) {
     let open = f32::from_bits(ANIM.load(Relaxed)) >= 0.99;
     let hot = if !open {
         0
+    } else if alert_on() {
+        if mouse_over(*ALERT_BUTTON.lock().unwrap()) { 9 } else { 0 }
     } else if speedtest::screen() {
         if mouse_over(*SPEED_BUTTON.lock().unwrap()) {
             2
@@ -2171,14 +2198,17 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if SKIP_UP.swap(false, Relaxed) {
                 return 0;
             }
-            // A click on an alert card just closes it.
+            let p = ((lp & 0xFFFF) as i16 as f32, ((lp >> 16) & 0xFFFF) as i16 as f32);
+            // A click on an alert card closes it; its button (if any) does its job first.
             if alert_on() {
+                if inside(*ALERT_BUTTON.lock().unwrap(), p) {
+                    killswitch::allow_anyway(); // the only alert button so far
+                }
                 dismiss_alert(hwnd);
                 return 0;
             }
             // Speed test: the gauge icon starts one; on its screen the button cancels / goes back.
             let open = f32::from_bits(ANIM.load(Relaxed)) >= 0.99;
-            let p = ((lp & 0xFFFF) as i16 as f32, ((lp >> 16) & 0xFFFF) as i16 as f32);
             if open && speedtest::screen() {
                 if inside(*SPEED_BUTTON.lock().unwrap(), p) {
                     speedtest::press();

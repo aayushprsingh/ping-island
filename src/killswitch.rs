@@ -51,8 +51,49 @@ pub enum State {
     NeedsAdmin, // switched on, but this copy isn't administrator
     Failed,     // Windows refused the filters
     Active,     // blocking everything outside the VPN
+    Paused,     // "Allow internet" was clicked: open until the VPN is back
 }
 pub static STATE: Mutex<State> = Mutex::new(State::Off);
+/// "Allow internet" on the alert: lift the block until the VPN is back.
+static PAUSED: AtomicBool = AtomicBool::new(false);
+/// Set to look again at once rather than at the next check.
+static WAKE: AtomicBool = AtomicBool::new(false);
+/// The VPN is up (as the kill switch last saw it).
+static VPN_UP: AtomicBool = AtomicBool::new(false);
+
+/// The kill switch is in force (blocking, or ready to block the moment the VPN drops).
+pub fn active() -> bool {
+    *STATE.lock().unwrap() == State::Active
+}
+/// The kill switch is keeping the internet out right now: in force with no VPN.
+pub fn blocking() -> bool {
+    active() && !VPN_UP.load(Relaxed)
+}
+/// The alert's "Allow internet" button: lifts the block until the VPN is back.
+pub fn allow_anyway() {
+    PAUSED.store(true, Relaxed);
+    WAKE.store(true, Relaxed);
+}
+
+/// Waits for the next check, or less if something asked to look again.
+fn nap() {
+    for _ in 0..(CHECK_MS / 50) {
+        if WAKE.swap(false, Relaxed) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn blocked_alert() {
+    push_alert(Alert {
+        title: "Internet blocked".into(),
+        text: "The VPN dropped. Kill switch is on.".into(),
+        color: BAD,
+        button: Some("Allow internet"),
+        sticky: true,
+    });
+}
 
 /// What the filters were last built from; rebuilt when it changes.
 #[derive(PartialEq, Default)]
@@ -69,19 +110,33 @@ pub fn killswitch_loop() {
     let mut app_dirs: HashSet<String> = VPN_DIRS.iter().map(|d| d.to_lowercase()).collect();
     loop {
         let want = CONFIG.lock().unwrap().kill_switch;
-        if !want || !apps::exact() {
+        let needle = CONFIG.lock().unwrap().vpn_match.trim().to_lowercase();
+        let vpn = vpn_luid(&needle);
+        let was_up = VPN_UP.swap(vpn.is_some(), Relaxed);
+        if vpn.is_some() {
+            PAUSED.store(false, Relaxed); // the VPN is back: the pause is over
+        }
+        let paused = PAUSED.load(Relaxed);
+        if !want || !apps::exact() || paused {
             if !engine.is_null() {
                 unsafe { FwpmEngineClose0(engine) }; // the filters go with the session
                 engine = null_mut();
                 ids.clear();
                 plan = Plan::default();
             }
-            *STATE.lock().unwrap() = if want { State::NeedsAdmin } else { State::Off };
-            std::thread::sleep(Duration::from_millis(CHECK_MS));
+            *STATE.lock().unwrap() = match (want, apps::exact(), paused) {
+                (false, ..) => State::Off,
+                (true, false, _) => State::NeedsAdmin,
+                _ => State::Paused,
+            };
+            if !want {
+                PAUSED.store(false, Relaxed);
+            }
+            nap();
             continue;
         }
-        let needle = CONFIG.lock().unwrap().vpn_match.trim().to_lowercase();
-        let next = Plan { vpn: vpn_luid(&needle), servers: vpn_servers(), apps: vpn_programs(&mut app_dirs) };
+        let was_active = active();
+        let next = Plan { vpn, servers: vpn_servers(), apps: vpn_programs(&mut app_dirs) };
         if engine.is_null() || next != plan {
             let ok = unsafe { rebuild(&mut engine, &mut ids, &next) };
             *STATE.lock().unwrap() = if ok { State::Active } else { State::Failed };
@@ -89,7 +144,18 @@ pub fn killswitch_loop() {
                 plan = next;
             }
         }
-        std::thread::sleep(Duration::from_millis(CHECK_MS));
+        // Tell what happened: the VPN dropped while the block holds, or came back.
+        if active() && was_active {
+            match (was_up, vpn.is_some()) {
+                (true, false) => blocked_alert(),
+                (false, true) => {
+                    let name = VPN_NAME.lock().unwrap().as_ref().map(|v| v.name.clone()).unwrap_or_else(|| "The VPN".into());
+                    alert(format!("{name} is back"), "Internet works again, through the VPN.".into(), GOOD);
+                }
+                _ => {}
+            }
+        }
+        nap();
     }
 }
 
@@ -304,6 +370,8 @@ pub fn status_text() -> &'static str {
         State::Off => "Off: apps can use the internet without the VPN",
         State::NeedsAdmin => "Not active: needs admin. Switch it off and on to restart as admin",
         State::Failed => "Not active: Windows refused the block",
+        State::Active if !VPN_UP.load(Relaxed) => "Blocking: no VPN, so no internet",
         State::Active => "Active: only the VPN can reach the internet",
+        State::Paused => "Paused: internet allowed until the VPN is back",
     }
 }
