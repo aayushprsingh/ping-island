@@ -1,11 +1,12 @@
-// The last 24 hours of pings to the main server, in five-minute slots: the island's
-// 24-hour graph, the card in settings and the report come from here. Kept in
+// The last week of pings to the main server, in five-minute slots: the island's
+// 24-hour graph, the cards in settings, the weekly summary and the report come from here. Kept in
 // pingwidget-day.txt next to the exe, so it survives restarts.
 
 use super::*;
 
 const SLOT_S: u64 = 300;
-const SLOTS: u64 = 24 * 3600 / SLOT_S;
+const SLOTS: u64 = 24 * 3600 / SLOT_S; // in a day
+const KEEP: u64 = 7 * SLOTS;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Slot {
@@ -69,9 +70,9 @@ pub fn save() {
     let _ = std::fs::write(path(), text);
 }
 
-/// Drops slots older than a day (and any "from the future" after a clock change).
+/// Drops slots older than a week (and any "from the future" after a clock change).
 fn trim(list: &mut VecDeque<Slot>, now: u64) {
-    list.retain(|s| s.at <= now && now - s.at < SLOTS);
+    list.retain(|s| s.at <= now && now - s.at < KEEP);
 }
 
 /// A ping to the main server: ms, or -1 for no reply.
@@ -114,10 +115,34 @@ pub fn total() -> Sum {
     parts(1)[0]
 }
 
-/// By hour of the clock, oldest first: ("2026-12-26 20", sum).
-pub fn hours() -> Vec<(String, Sum)> {
-    let mut out: Vec<(String, Sum)> = Vec::new();
+/// The whole week in one.
+pub fn week_total() -> Sum {
+    let mut t = Sum::default();
+    DAY.lock().unwrap().iter().for_each(|s| t.add(s));
+    t
+}
+
+/// The hour of the day that was slowest over the week: (hour, average ms).
+pub fn week_worst_hour() -> Option<(String, i32)> {
+    let mut by = vec![Sum::default(); 24];
     for s in DAY.lock().unwrap().iter() {
+        if let Ok(h) = outage::stamp(s.start())[11..13].parse::<usize>() {
+            by[h.min(23)].add(s);
+        }
+    }
+    // An hour needs some pings to count, and there must be a few hours to compare.
+    let known: Vec<(usize, i32)> = by.iter().enumerate().filter(|(_, s)| s.ok >= 100).filter_map(|(h, s)| Some((h, s.avg()?))).collect();
+    if known.len() < 3 {
+        return None;
+    }
+    known.into_iter().max_by_key(|h| h.1).map(|(h, ms)| (format!("{h:02}:00"), ms))
+}
+
+/// By hour of the clock, oldest first: ("2026-12-26 20", sum).
+pub fn hours(days: u64) -> Vec<(String, Sum)> {
+    let from = (outage::now() / SLOT_S).saturating_sub(days * SLOTS);
+    let mut out: Vec<(String, Sum)> = Vec::new();
+    for s in DAY.lock().unwrap().iter().filter(|s| s.at > from) {
         let hour = outage::stamp(s.start())[..13].to_string();
         if out.last().is_none_or(|(h, _)| *h != hour) {
             out.push((hour, Sum::default()));
@@ -129,7 +154,7 @@ pub fn hours() -> Vec<(String, Sum)> {
 
 /// The settings card's title: "Last 24 hours · slowest at 20:00 (310 ms)".
 pub fn title() -> String {
-    let hours: Vec<(String, i32)> = hours().into_iter().filter_map(|(h, s)| Some((h, s.avg()?))).collect();
+    let hours: Vec<(String, i32)> = hours(1).into_iter().filter_map(|(h, s)| Some((h, s.avg()?))).collect();
     let mut t = "Last 24 hours".to_string();
     if hours.len() >= 3 {
         if let Some((h, ms)) = hours.iter().max_by_key(|h| h.1) {
@@ -152,7 +177,8 @@ mod tests {
         assert!(!p[0].empty() && !p[89].empty());
         assert_eq!(p.iter().filter(|x| !x.empty()).count(), 2);
         assert_eq!((p[89].avg(), p[89].loss()), (Some(100), 50));
+        l.push_front(s(now - KEEP));
         trim(&mut l, now);
-        assert_eq!(l.len(), 2);
+        assert_eq!(l.len(), 3); // gone: over a week old, and from the future
     }
 }

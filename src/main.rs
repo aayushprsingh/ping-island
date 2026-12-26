@@ -16,6 +16,8 @@ mod settings;
 mod signin;
 mod speedtest;
 mod usage;
+mod vpnlog;
+mod week;
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -168,6 +170,8 @@ struct Config {
     alert_weak: bool,    // notify when the Wi-Fi signal stays weak
     alert_router: bool,  // notify when the router stops / starts answering
     alert_daily: bool,   // a summary card of yesterday when a new day starts
+    alert_weekly: bool,  // ... and of the last 7 days on Mondays
+    auto_check: bool,    // find the cause (check.rs) when the ping stays high or the internet drops
     graph_view: u32,     // island graph: 0 = ping + traffic, 1 = ping, 2 = traffic, 3 = apps, 4 = last 24 hours (click the graph to switch)
     position: u32,       // where the bar sits: see POSITIONS
     screen: u32,         // which screen: 0 = the main one, n = the nth other one, FOLLOW_MOUSE (see work_area)
@@ -187,7 +191,7 @@ struct Config {
 }
 
 static CONFIG: Mutex<Config> =
-    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, alert_weak: true, alert_router: true, alert_daily: true, graph_view: 0, position: 0, screen: 0, more_hosts: [String::new(), String::new()], accent: 0, see_through: 8, theme: 0, speed_single: false, speed_quick: false, kill_switch: false, tooltips: true, open_click: false, ks_allow: Vec::new(), ks_block: Vec::new(), ks_keep: false, admin_start: String::new() });
+    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, alert_weak: true, alert_router: true, alert_daily: true, alert_weekly: true, auto_check: true, graph_view: 0, position: 0, screen: 0, more_hosts: [String::new(), String::new()], accent: 0, see_through: 8, theme: 0, speed_single: false, speed_quick: false, kill_switch: false, tooltips: true, open_click: false, ks_allow: Vec::new(), ks_block: Vec::new(), ks_keep: false, admin_start: String::new() });
 static TRAFFIC: Mutex<VecDeque<(Instant, u64, u64)>> = Mutex::new(VecDeque::new()); // (when, up B/s, down B/s), every second
 static DNS_DOWN: AtomicBool = AtomicBool::new(false); // lookups failing while the ping works
 static PING_THREAD: OnceLock<std::thread::Thread> = OnceLock::new(); // woken early when settings change
@@ -513,6 +517,8 @@ fn load_config() {
                 "alert_weak" => cfg.alert_weak = v == "1",
                 "alert_router" => cfg.alert_router = v == "1",
                 "alert_daily" => cfg.alert_daily = v == "1",
+                "alert_weekly" => cfg.alert_weekly = v == "1",
+                "auto_check" => cfg.auto_check = v == "1",
                 "graph_view" => cfg.graph_view = v.parse().unwrap_or(0).min(GRAPH_VIEWS - 1),
                 "position" => cfg.position = v.parse().unwrap_or(0).min(POSITIONS.len() as u32 - 1),
                 "screen" => cfg.screen = v.parse().unwrap_or(0),
@@ -557,10 +563,10 @@ fn apply_config(cfg: Config) {
 
 fn save_config(cfg: &Config) {
     let text = format!(
-        "host={}\nhost2={}\nhost3={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\nalert_weak={}\nalert_router={}\nalert_daily={}\ngraph_view={}\nposition={}\nscreen={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nspeed_quick={}\nkill_switch={}\ntooltips={}\nopen_click={}\nks_allow={}\nks_block={}\nks_keep={}\nadmin_start={}\n",
+        "host={}\nhost2={}\nhost3={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\nalert_weak={}\nalert_router={}\nalert_daily={}\nalert_weekly={}\nauto_check={}\ngraph_view={}\nposition={}\nscreen={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nspeed_quick={}\nkill_switch={}\ntooltips={}\nopen_click={}\nks_allow={}\nks_block={}\nks_keep={}\nadmin_start={}\n",
         cfg.host, cfg.more_hosts[0], cfg.more_hosts[1], cfg.interval_s, cfg.warn_ms, cfg.vpn_match, cfg.graph_min, cfg.bar_traffic as u8,
         cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_windows as u8, cfg.router,
-        cfg.dns_name, cfg.alert_dns as u8, cfg.alert_weak as u8, cfg.alert_router as u8, cfg.alert_daily as u8, cfg.graph_view, cfg.position, cfg.screen, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.speed_quick as u8, cfg.kill_switch as u8, cfg.tooltips as u8, cfg.open_click as u8, cfg.ks_allow.join("|"), cfg.ks_block.join("|"), cfg.ks_keep as u8, cfg.admin_start
+        cfg.dns_name, cfg.alert_dns as u8, cfg.alert_weak as u8, cfg.alert_router as u8, cfg.alert_daily as u8, cfg.alert_weekly as u8, cfg.auto_check as u8, cfg.graph_view, cfg.position, cfg.screen, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.speed_quick as u8, cfg.kill_switch as u8, cfg.tooltips as u8, cfg.open_click as u8, cfg.ks_allow.join("|"), cfg.ks_block.join("|"), cfg.ks_keep as u8, cfg.admin_start
     );
     let _ = std::fs::write(config_path(), text);
 }
@@ -743,6 +749,7 @@ fn location_loop() {
             // VPN connected, disconnected or switched: forget the old place.
             last = current.clone();
             *VPN_LOC.lock().unwrap() = None;
+            vpnlog::moved();
             unsafe { PostMessageW(MAIN_HWND.load(Relaxed) as HWND, WM_APP_UPDATE, 0, 0) };
             next = current.map(|_| Instant::now() + Duration::from_secs(3)); // let the tunnel settle
             since_change = 0;
@@ -754,6 +761,9 @@ fn location_loop() {
         let loc = lookup_location();
         let found = loc.is_some();
         if VPN_NAME.lock().unwrap().as_ref().map(|v| v.name.clone()) == last {
+            if let (Some(l), Some(vpn)) = (&loc, &last) {
+                vpnlog::seen_at(vpn, &l.place);
+            }
             if found {
                 *VPN_LOC.lock().unwrap() = loc;
             }
@@ -832,6 +842,15 @@ fn traffic_loop() {
             usage::save();
             if CONFIG.lock().unwrap().alert_daily {
                 alert(title, text, VPN_ON);
+            }
+        }
+        // A new week: a card about the last 7 days.
+        if usage::take_week() {
+            usage::save();
+            if CONFIG.lock().unwrap().alert_weekly {
+                if let Some(text) = week::card_text() {
+                    alert("Your week".into(), text, VPN_ON);
+                }
             }
         }
         unsafe { PostMessageW(MAIN_HWND.load(Relaxed) as HWND, WM_APP_TRAFFIC, 0, 0) };
@@ -980,6 +999,9 @@ fn ping_loop() {
         PING_MS.store(ms, Relaxed);
         usage::ping(ms); // for the day's average
         day::add(ms);
+        if !speedtest::busy_within(5) {
+            vpnlog::ping(ms);
+        }
         {
             // Keep the longest span the graph can show, so changing the setting keeps old data.
             let mut h = HISTORY.lock().unwrap();
@@ -1068,6 +1090,7 @@ fn ping_loop() {
                 };
                 let ago = (fails - 1) as u64 * cfg.interval_s.max(1) as u64; // since the first failed ping
                 outage::begin(outage::Kind::Offline, why, ago);
+                check::explain(outage::Kind::Offline);
             }
             if fails >= OFFLINE_AFTER && !offline_alerted && !router_alerted && cfg.alert_offline && !speedtest::busy_within(5) && !killswitch::blocking() {
                 let text = match router_ms {
@@ -1095,6 +1118,7 @@ fn ping_loop() {
                 slow_alerted = true;
                 let detail = format!("Ping averaged {avg} ms (limit {} ms)", cfg.warn_ms);
                 outage::begin(outage::Kind::Slow, detail, SLOW_FOR_S);
+                check::explain(outage::Kind::Slow);
                 if cfg.alert_slow {
                     let text = format!("Ping averaged {avg} ms for {SLOW_FOR_S} seconds (limit {} ms).", cfg.warn_ms);
                     alert("Connection is slow".into(), text, SLOW);
@@ -1106,6 +1130,7 @@ fn ping_loop() {
             }
         }
         let found = detect_vpn(&cfg.vpn_match);
+        vpnlog::tick(found.is_some());
         {
             // A VPN that was up and is now gone counts as dropped until it is back
             // or the user clicks the bar (we can't tell a failure from switching it off).
@@ -2771,11 +2796,13 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             // Windows is shutting down / signing out
             usage::save();
             day::save();
+            vpnlog::save();
             outage::close_all();
         }
         WM_DESTROY => {
             usage::save();
             day::save();
+            vpnlog::save();
             outage::close_all();
             Shell_NotifyIconW(NIM_DELETE, &tray_data(hwnd));
             PostQuitMessage(0);
@@ -2867,6 +2894,7 @@ fn main() {
         add_tray(hwnd);
         SetTimer(hwnd, TIMER_WATCH, 1000, None);
         day::load();
+        vpnlog::load();
         std::thread::spawn(ping_loop);
         std::thread::spawn(more_loop);
         std::thread::spawn(location_loop);

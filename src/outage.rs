@@ -86,6 +86,29 @@ pub fn end(kind: Kind, note: Option<&str>) {
     save(&list);
 }
 
+/// Between the cause found by the automatic check and the rest of the details.
+const CAUSE: &str = "  \u{00B7}  ";
+
+/// The start of the outage going on now, if its cause hasn't been found yet.
+pub fn unexplained(kind: Kind) -> Option<u64> {
+    let list = EVENTS.lock().unwrap();
+    list.iter().rev().find(|e| e.kind == kind && e.end.is_none() && !e.detail.contains(CAUSE)).map(|e| e.start)
+}
+
+/// Notes the cause of the outage that started at `start` (it may be over by now).
+pub fn explain(kind: Kind, start: u64, cause: &str) {
+    let mut list = EVENTS.lock().unwrap();
+    if let Some(e) = list.iter_mut().rev().find(|e| e.kind == kind && e.start == start) {
+        e.detail = format!("{cause}{CAUSE}{}", e.detail);
+        save(&list);
+    }
+}
+
+/// The cause found, if the automatic check got to it.
+pub fn cause(e: &Event) -> Option<&str> {
+    e.detail.split_once(CAUSE).map(|(c, _)| c)
+}
+
 /// The widget is closing: whatever is still going on ends here, as far as we know.
 pub fn close_all() {
     let mut list = EVENTS.lock().unwrap();
@@ -152,7 +175,8 @@ pub fn summary() -> (String, String) {
                 return None;
             }
             let total: u64 = hits.iter().map(|e| e.end.unwrap_or(t).saturating_sub(e.start)).sum();
-            Some(format!("{} {}\u{00D7} ({})", k.name(), hits.len(), duration(total)))
+            let name = match k { Kind::Offline => "Down", Kind::Vpn => "VPN", Kind::Dns => "Websites", Kind::Slow => "Slow" }; // short, so all four fit
+            Some(format!("{name} {}\u{00D7} ({})", hits.len(), duration(total)))
         })
         .collect();
     let text = if parts.is_empty() { "No problems in the last 7 days".to_string() } else { parts.join("  \u{00B7}  ") };

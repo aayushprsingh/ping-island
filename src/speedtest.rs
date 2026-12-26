@@ -699,6 +699,9 @@ fn save_result(l: &Live) {
         single: l.single,
         quick: l.quick,
     };
+    if !entry.single {
+        vpnlog::speed(entry.down, entry.up); // Single is slower by design: not comparable
+    }
     let mut list = RESULTS.lock().unwrap();
     list.insert(0, entry);
     list.truncate(KEEP);

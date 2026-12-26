@@ -1,4 +1,4 @@
-// "Save report": outages, speed tests and the last day's ping by hour in one .csv file,
+// "Save report": outages, speed tests, VPN locations and the week's ping by hour in one .csv file,
 // to open in Excel or send to the internet provider.
 
 use super::*;
@@ -47,9 +47,14 @@ pub fn text() -> String {
         ]);
     }
     let host = CONFIG.lock().unwrap().host.clone();
-    out += &format!("\r\nPING BY HOUR (last 24 hours; {})\r\n", field(&host));
+    out += "\r\nVPN LOCATIONS\r\n";
+    out += &head("VPN,Location,Average ping ms,Lost %,Download Mbps,Upload Mbps,Speed tests");
+    for r in vpnlog::rows() {
+        out += &row(&r);
+    }
+    out += &format!("\r\nPING BY HOUR (last 7 days; {})\r\n", field(&host));
     out += &head("Hour,Average ms,Lost %");
-    for (hour, s) in day::hours() {
+    for (hour, s) in day::hours(7) {
         out += &row(&[format!("{hour}:00"), s.avg().map_or(String::new(), |a| a.to_string()), s.loss().to_string()]);
     }
     out

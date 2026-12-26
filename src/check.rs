@@ -49,6 +49,7 @@ struct Found {
     blocked: bool,       // by the kill switch
     warn: i32,
     host: String,
+    at: u64, // unix time
 }
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -66,11 +67,56 @@ pub fn start() {
         return;
     }
     std::thread::spawn(|| {
-        let found = measure();
-        *FOUND.lock().unwrap() = Some(found);
-        RUNNING.store(false, Relaxed);
-        unsafe { PostMessageW(MAIN_HWND.load(Relaxed) as HWND, WM_APP_UPDATE, 0, 0) }; // settings redraws
+        run();
     });
+}
+
+/// Runs the check (RUNNING is ours already) and shows it; gives what it found.
+fn run() -> Found {
+    let found = measure();
+    *FOUND.lock().unwrap() = Some(found.clone());
+    RUNNING.store(false, Relaxed);
+    unsafe { PostMessageW(MAIN_HWND.load(Relaxed) as HWND, WM_APP_UPDATE, 0, 0) }; // settings redraws
+    found
+}
+
+/// An outage has just been noted: find out where the problem is, and note that with it.
+pub fn explain(kind: outage::Kind) {
+    if !CONFIG.lock().unwrap().auto_check {
+        return;
+    }
+    let Some(start) = outage::unexplained(kind) else { return };
+    std::thread::spawn(move || {
+        // Wait for a check that's already going.
+        for _ in 0..60 {
+            if !RUNNING.swap(true, Relaxed) {
+                let mut f = run();
+                // A slow spell lasts until it's 10% under the limit, so judge it by that.
+                f.warn = f.warn * 9 / 10;
+                outage::explain(kind, start, &cause(&f));
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+}
+
+fn cause(f: &Found) -> String {
+    match verdict(f).0 {
+        v if v == ALL_FINE => "Passed before it was checked".into(),
+        v => v,
+    }
+}
+
+/// The button's description.
+pub fn hint() -> String {
+    if running() {
+        return "Checking... a few seconds".into();
+    }
+    match FOUND.lock().unwrap().as_ref() {
+        Some(f) => format!("Last check: {}", speedtest::when_text(&outage::stamp(f.at))),
+        None => "Tests each step for you".into(),
+    }
 }
 
 fn measure() -> Found {
@@ -85,6 +131,7 @@ fn measure() -> Found {
         blocked: killswitch::blocking(),
         warn: cfg.warn_ms as i32,
         host: cfg.host.clone(),
+        at: outage::now(),
         ..Found::default()
     };
     std::thread::scope(|s| {
@@ -145,6 +192,7 @@ unsafe fn probe(icmp: HANDLE, ip: Ipv4Addr, hops: Option<u8>) -> Option<i32> {
 }
 
 // ---- The answer ----
+const ALL_FINE: &str = "Nothing is slow right now";
 const WEAK_DBM: i32 = -75;
 const ROUTER_SLOW_MS: i32 = 30;
 const DNS_SLOW_MS: i32 = 1000;
@@ -193,7 +241,7 @@ fn verdict(f: &Found) -> (String, String) {
     match f.dns_ms {
         None => v("Website names (DNS)", "Pings are fine but names can't be looked up"),
         Some(ms) if ms > DNS_SLOW_MS => v("Website names (DNS)", "Pings are fine but looking up names is slow"),
-        _ => v("Nothing is slow right now", "Check again when it feels slow"),
+        _ => v(ALL_FINE, "Check again when it feels slow"),
     }
 }
 
@@ -237,7 +285,7 @@ mod tests {
     }
     const NONE: Step = Step { ms: None, lost: PINGS };
     fn says(vpn: bool, signal: i32, router: Step, next: Step, net: Step, dns: Option<i32>) -> String {
-        verdict(&Found { vpn, signal: Some(signal), router, next, net, dns_ms: dns, blocked: false, warn: 150, host: "x".into() }).0
+        verdict(&Found { vpn, signal: Some(signal), router, next, net, dns_ms: dns, blocked: false, warn: 150, host: "x".into(), at: 0 }).0
     }
 
     #[test]

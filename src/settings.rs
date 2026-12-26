@@ -55,6 +55,7 @@ const PAGES: &[Page] = &[
     Page { name: "Kill switch", icon: 0xEA18, color: VPN_ON, subtitle: "No internet without the VPN" },
     Page { name: "App access", icon: 0xE71D, color: 0x6FA8FF, subtitle: "Apps the kill switch lets through, and apps kept offline" },
     Page { name: "Find problems", icon: 0xE9D9, color: 0x3BDDE6, subtitle: "Find out where and when the internet is slow" },
+    Page { name: "VPN locations", icon: 0xE774, color: VPN_ON, subtitle: "Compares the locations you use, best first" },
 ];
 
 #[derive(Clone, Copy)]
@@ -104,12 +105,14 @@ const ROWS: &[Row] = &[
     Row { page: 2, title: "VPN adapter", desc: "Empty finds it automatically", ctl: Ctl::Text(1) },
     Row { page: 2, title: "Found now", desc: "", ctl: Ctl::Info(0) },
 
+    Row { page: 2, title: "Time connected", desc: "", ctl: Ctl::Info(19) },
     Row { page: 2, title: "", desc: "", ctl: Ctl::Info(17) },
     Row { page: 2, title: "Leak log", desc: "Each app that skipped the VPN", ctl: Ctl::Button("Open leak log") },
     Row { page: 4, title: "Since the PC started", desc: "", ctl: Ctl::Info(1) },
     Row { page: 4, title: "Today", desc: "", ctl: Ctl::Info(2) },
     Row { page: 4, title: "This month", desc: "", ctl: Ctl::Info(3) },
     Row { page: 4, title: "Daily summary", desc: "Yesterday's outages, data, ping", ctl: Ctl::Toggle(11) },
+    Row { page: 4, title: "Weekly summary", desc: "The last 7 days, on Mondays", ctl: Ctl::Toggle(14) },
     Row { page: 4, title: "", desc: "", ctl: Ctl::Info(15) },
     Row { page: 4, title: "Exact app usage", desc: "Restarts it as admin", ctl: Ctl::Button("Turn on") },
     Row { page: 4, title: "Exact app usage", desc: "", ctl: Ctl::Info(16) },
@@ -123,10 +126,12 @@ const ROWS: &[Row] = &[
     Row { page: 5, title: "", desc: "", ctl: Ctl::Info(9) },
     // Outages: a 7-day summary, the latest four, and the full log.
     Row { page: 6, title: "", desc: "", ctl: Ctl::Info(10) },
+    Row { page: 6, title: "", desc: "", ctl: Ctl::Info(25) },
     Row { page: 6, title: "", desc: "", ctl: Ctl::Info(11) },
     Row { page: 6, title: "", desc: "", ctl: Ctl::Info(12) },
     Row { page: 6, title: "", desc: "", ctl: Ctl::Info(13) },
     Row { page: 6, title: "", desc: "", ctl: Ctl::Info(14) },
+    Row { page: 6, title: "Find the cause", desc: "Checks each step when it's bad", ctl: Ctl::Toggle(15) },
     Row { page: 6, title: "Full log", desc: "Every outage, with exact times", ctl: Ctl::Button("Open log") },
     Row { page: 7, title: "Light or dark", desc: "Follows Windows by default", ctl: Ctl::Choice(2) },
     Row { page: 7, title: "Accent colour", desc: "Island edge, buttons, switches", ctl: Ctl::Choice(1) },
@@ -159,6 +164,15 @@ const ROWS: &[Row] = &[
     Row { page: 10, title: "", desc: "", ctl: Ctl::Info(24) },
     Row { page: 10, title: "", desc: "", ctl: Ctl::Day },
     Row { page: 10, title: "Report", desc: "Outages, speed tests, ping", ctl: Ctl::Button("Save file") },
+    // VPN locations: which is best, then each one.
+    Row { page: 11, title: "", desc: "", ctl: Ctl::Info(30) },
+    Row { page: 11, title: "", desc: "", ctl: Ctl::Info(31) },
+    Row { page: 11, title: "", desc: "", ctl: Ctl::Info(32) },
+    Row { page: 11, title: "", desc: "", ctl: Ctl::Info(33) },
+    Row { page: 11, title: "", desc: "", ctl: Ctl::Info(34) },
+    Row { page: 11, title: "", desc: "", ctl: Ctl::Info(35) },
+    Row { page: 11, title: "", desc: "", ctl: Ctl::Info(36) },
+    Row { page: 11, title: "", desc: "", ctl: Ctl::Info(37) },
 ];
 
 struct SliderDef {
@@ -216,14 +230,14 @@ struct State {
     hover: Option<usize>, // hovered tab
     drag: Option<usize>,  // slider being dragged
     value: [u32; 4],
-    toggles: [bool; 14],
+    toggles: [bool; 16],
     edits: [HWND; 6],
     choice: [u32; CHOICES],
 }
 
 thread_local! {
     static ST: RefCell<State> = const {
-        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2, 8], toggles: [false; 14], edits: [null_mut(); 6], choice: [0; CHOICES] })
+        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2, 8], toggles: [false; 16], edits: [null_mut(); 6], choice: [0; CHOICES] })
     };
 }
 
@@ -341,6 +355,7 @@ fn shown(r: &Row) -> bool {
         Ctl::Button("Turn on") => !apps::exact(),       // ... off: the button to turn it on
         Ctl::App(n) => n < CONFIG.lock().unwrap().ks_allow.len(),
         Ctl::Info(20..=24) => check::done(),
+        Ctl::Info(i @ 31..=37) => vpnlog::places() > i - 31,
         Ctl::Blocked(n) => n < CONFIG.lock().unwrap().ks_block.len(),
         _ => true,
     }
@@ -423,8 +438,8 @@ unsafe fn draw(g: &Gfx) {
         let desc = match row.ctl {
             Ctl::Info(i) => info_text(i),
             Ctl::Chart | Ctl::Day => String::new(),
-            Ctl::Button("Check now") if check::running() => "Checking... a few seconds".into(),
-            Ctl::Button("Check now") => "Tests each step for you".into(),
+            Ctl::Button("Check now") => check::hint(),
+            Ctl::Text(2) => router_hint(),
             Ctl::Toggle(7) => killswitch::status_text().to_string(),
             Ctl::App(n) => allowed(n),
             Ctl::Blocked(n) => blocked(n),
@@ -464,6 +479,27 @@ fn outage_at(n: usize) -> Option<outage::Event> {
     outage::EVENTS.lock().unwrap().iter().rev().nth(n).cloned()
 }
 
+/// The router card: which one was found, and whether it answers.
+fn router_hint() -> String {
+    let set = !CONFIG.lock().unwrap().router.is_empty();
+    let found = LAN.lock().unwrap().as_ref().and_then(|l| l.gateway);
+    let vpn = VPN_NAME.lock().unwrap().is_some();
+    let says = match ROUTER_MS.load(Relaxed) {
+        ms if ms >= 0 => format!("answers in {} ms", ms.max(1)),
+        -1 => "not answering".into(),
+        -3 if vpn => "hidden by the VPN".into(),
+        -3 => "ignores pings".into(),
+        _ => String::new(),
+    };
+    match (set, found) {
+        (true, _) if says.is_empty() => "Not checked yet".into(),
+        (true, _) => says[..1].to_uppercase() + &says[1..],
+        (false, None) => "Not found".into(),
+        (false, Some(ip)) if says.is_empty() => ip.to_string(),
+        (false, Some(ip)) => format!("{ip}, {says}"),
+    }
+}
+
 fn info_title(i: usize) -> String {
     match i {
         10 => return outage::summary().0,
@@ -472,6 +508,8 @@ fn info_title(i: usize) -> String {
         15 => return "Apps online now (open connections)".into(),
         17 => return leak::summary().0,
         20..=24 => return check::card(i - 20).0,
+        25 => return week::card().0,
+        30..=37 => return vpnlog::card(i - 30).0,
         _ => {}
     }
     let results = speedtest::RESULTS.lock().unwrap();
@@ -488,6 +526,9 @@ fn info_text(i: usize) -> String {
         15 => return apps::summary(),
         17 => return leak::summary().1,
         20..=24 => return check::card(i - 20).1,
+        19 => return vpnlog::time_text(),
+        25 => return week::card().1,
+        30..=37 => return vpnlog::card(i - 30).1,
         18 => return killswitch::status_text().into(),
         16 => return "On: running as administrator until the widget restarts".into(),
         11..=14 => return outage_at(i - 11).map(|e| e.detail).unwrap_or_default(),
@@ -965,6 +1006,8 @@ unsafe fn apply(hwnd: HWND) {
     cfg.alert_router = toggles[10];
     cfg.alert_daily = toggles[11];
     cfg.ks_keep = toggles[12];
+    cfg.alert_weekly = toggles[14];
+    cfg.auto_check = toggles[15];
     if toggles[6] != autostart_on() {
         set_autostart(toggles[6]); // kept in Windows' startup list, not in the ini
     }
@@ -1218,7 +1261,7 @@ pub unsafe fn open() {
         s.hover = None;
         s.drag = None;
         s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min), snap(3, cfg.see_through)];
-        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch, cfg.tooltips, cfg.alert_weak, cfg.alert_router, cfg.alert_daily, cfg.ks_keep, signin::on()];
+        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch, cfg.tooltips, cfg.alert_weak, cfg.alert_router, cfg.alert_daily, cfg.ks_keep, signin::on(), cfg.alert_weekly, cfg.auto_check];
         s.choice = [cfg.position, cfg.accent, cfg.theme, cfg.open_click as u32, screen_choice(cfg.screen)];
     });
 

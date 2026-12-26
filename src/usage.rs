@@ -24,6 +24,7 @@ pub struct Usage {
     pub prev_down: u64,
     pub prev_up: u64,
     pub prev_ping: Option<u32>, // average ms
+    week: u64, // number of the week (Monday to Sunday) we're in, for the weekly summary
     boot: u64,          // when the PC started (seconds since 1970), to tell one start from the next
     counted_down: u64,  // how far into Windows' counters we have counted for that start
     counted_up: u64,
@@ -42,6 +43,7 @@ pub static USAGE: Mutex<Usage> = Mutex::new(Usage {
     prev_down: 0,
     prev_up: 0,
     prev_ping: None,
+    week: 0,
     boot: 0,
     counted_down: 0,
     counted_up: 0,
@@ -49,6 +51,25 @@ pub static USAGE: Mutex<Usage> = Mutex::new(Usage {
 pub static SINCE_START_DOWN: AtomicU64 = AtomicU64::new(0);
 pub static SINCE_START_UP: AtomicU64 = AtomicU64::new(0);
 static SUMMARY_DUE: AtomicBool = AtomicBool::new(false); // a day just ended: show its summary card
+
+static WEEK_DUE: AtomicBool = AtomicBool::new(false); // likewise a week
+
+/// Weeks counted from 1970, local time, starting on Mondays (1970 began on a Thursday).
+fn this_week() -> u64 {
+    use windows_sys::Win32::System::Time::SystemTimeToFileTime;
+    unsafe {
+        let (mut t, mut ft) = (zeroed::<SYSTEMTIME>(), zeroed::<FILETIME>());
+        GetLocalTime(&mut t);
+        SystemTimeToFileTime(&t, &mut ft);
+        let secs = ((ft.dwHighDateTime as u64) << 32 | ft.dwLowDateTime as u64) / 10_000_000;
+        (secs.saturating_sub(11_644_473_600) / 86400 + 3) / 7
+    }
+}
+
+/// True once after a new week started.
+pub fn take_week() -> bool {
+    WEEK_DUE.swap(false, Relaxed)
+}
 
 fn today() -> (u16, u16, u16) {
     let mut t = unsafe { zeroed() };
@@ -78,6 +99,13 @@ fn roll(u: &mut Usage) {
         u.ping_sum = 0;
         u.ping_n = 0;
     }
+    let week = this_week();
+    if u.week != week {
+        if u.week != 0 {
+            WEEK_DUE.store(true, Relaxed);
+        }
+        u.week = week;
+    }
     if u.month != (d.0, d.1) {
         u.month = (d.0, d.1);
         u.month_down = 0;
@@ -105,6 +133,7 @@ pub fn load() {
                 "prev_down" => u.prev_down = n,
                 "prev_up" => u.prev_up = n,
                 "prev_ping" => u.prev_ping = v.trim().parse().ok(),
+                "week" => u.week = n,
                 "boot" => u.boot = n,
                 "counted_down" => u.counted_down = n,
                 "counted_up" => u.counted_up = n,
@@ -176,10 +205,10 @@ pub fn add(down_delta: u64, up_delta: u64, down: u64, up: u64) {
 pub fn save() {
     let u = USAGE.lock().unwrap();
     let text = format!(
-        "day={}-{:02}-{:02}\nday_down={}\nday_up={}\nmonth={}-{:02}\nmonth_down={}\nmonth_up={}\nping_sum={}\nping_n={}\nprev_day={}-{:02}-{:02}\nprev_down={}\nprev_up={}\nprev_ping={}\nboot={}\ncounted_down={}\ncounted_up={}\n",
+        "day={}-{:02}-{:02}\nday_down={}\nday_up={}\nmonth={}-{:02}\nmonth_down={}\nmonth_up={}\nping_sum={}\nping_n={}\nprev_day={}-{:02}-{:02}\nprev_down={}\nprev_up={}\nprev_ping={}\nweek={}\nboot={}\ncounted_down={}\ncounted_up={}\n",
         u.day.0, u.day.1, u.day.2, u.day_down, u.day_up, u.month.0, u.month.1, u.month_down, u.month_up,
         u.ping_sum, u.ping_n, u.prev_day.0, u.prev_day.1, u.prev_day.2, u.prev_down, u.prev_up,
-        u.prev_ping.map_or(String::new(), |p| p.to_string()), u.boot, u.counted_down, u.counted_up
+        u.prev_ping.map_or(String::new(), |p| p.to_string()), u.week, u.boot, u.counted_down, u.counted_up
     );
     let _ = std::fs::write(path(), text);
 }
