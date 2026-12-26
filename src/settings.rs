@@ -79,6 +79,8 @@ const ROWS: &[Row] = &[
     Row { page: 0, title: "Slow above", desc: "Slower pings turn the dot amber", ctl: Ctl::Slider(1) },
     Row { page: 0, title: "Graph shows", desc: "How far back the graph goes", ctl: Ctl::Slider(2) },
     Row { page: 1, title: "Position", desc: "Where the bar sits on the screen", ctl: Ctl::Choice(0) },
+    Row { page: 1, title: "Open the island", desc: "Point at the bar, or click it", ctl: Ctl::Choice(3) },
+    Row { page: 1, title: "Tooltips", desc: "Describe items you point at", ctl: Ctl::Toggle(8) },
     Row { page: 1, title: "Upload and download", desc: "Show the speeds in the bar", ctl: Ctl::Toggle(0) },
     Row { page: 1, title: "Start with Windows", desc: "Opens when you sign in", ctl: Ctl::Toggle(6) },
     Row { page: 3, title: "VPN dropped", desc: "Drops, and reconnects", ctl: Ctl::Toggle(1) },
@@ -137,10 +139,11 @@ fn choice_options(i: usize) -> Vec<&'static str> {
     match i {
         0 => POSITIONS.iter().map(|p| p.0).collect(),
         1 => ACCENTS.iter().map(|a| a.0).collect(),
+        3 => vec!["On hover", "On click"],
         _ => THEMES.to_vec(),
     }
 }
-const CHOICES: usize = 3;
+const CHOICES: usize = 4;
 
 // ---- State (UI thread only) ----
 struct State {
@@ -148,14 +151,14 @@ struct State {
     hover: Option<usize>, // hovered tab
     drag: Option<usize>,  // slider being dragged
     value: [u32; 4],
-    toggles: [bool; 8],
+    toggles: [bool; 9],
     edits: [HWND; 4],
     choice: [u32; CHOICES],
 }
 
 thread_local! {
     static ST: RefCell<State> = const {
-        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2, 8], toggles: [false; 8], edits: [null_mut(); 4], choice: [0; CHOICES] })
+        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2, 8], toggles: [false; 9], edits: [null_mut(); 4], choice: [0; CHOICES] })
     };
 }
 
@@ -659,12 +662,14 @@ unsafe fn apply(hwnd: HWND) {
     cfg.alert_windows = toggles[4];
     cfg.alert_dns = toggles[5];
     cfg.kill_switch = toggles[7];
+    cfg.tooltips = toggles[8];
     if toggles[6] != autostart_on() {
         set_autostart(toggles[6]); // kept in Windows' startup list, not in the ini
     }
     cfg.position = choice[0];
     cfg.accent = choice[1];
     cfg.theme = choice[2];
+    cfg.open_click = choice[3] == 1;
     apply_config(cfg);
     InvalidateRect(hwnd, null(), 0);
 }
@@ -886,8 +891,8 @@ pub unsafe fn open() {
         s.hover = None;
         s.drag = None;
         s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min), snap(3, cfg.see_through)];
-        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch];
-        s.choice = [cfg.position, cfg.accent, cfg.theme];
+        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch, cfg.tooltips];
+        s.choice = [cfg.position, cfg.accent, cfg.theme, cfg.open_click as u32];
     });
 
     let k = scale();

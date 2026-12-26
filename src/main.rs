@@ -166,10 +166,12 @@ struct Config {
     theme: u32,          // index into THEMES
     speed_single: bool,  // speed test over one connection instead of several
     kill_switch: bool,   // only the VPN may reach the internet (needs administrator)
+    tooltips: bool,      // describe island items when the pointer rests on them
+    open_click: bool,    // the bar opens the island when clicked, not when hovered
 }
 
 static CONFIG: Mutex<Config> =
-    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, graph_view: 0, position: 0, accent: 0, see_through: 8, theme: 0, speed_single: false, kill_switch: false });
+    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, graph_view: 0, position: 0, accent: 0, see_through: 8, theme: 0, speed_single: false, kill_switch: false, tooltips: true, open_click: false });
 static TRAFFIC: Mutex<VecDeque<(Instant, u64, u64)>> = Mutex::new(VecDeque::new()); // (when, up B/s, down B/s), every second
 static DNS_DOWN: AtomicBool = AtomicBool::new(false); // lookups failing while the ping works
 static PING_THREAD: OnceLock<std::thread::Thread> = OnceLock::new(); // woken early when settings change
@@ -242,6 +244,7 @@ static TIP_SHOWN: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 fn tip(r: [f32; 4], text: impl Into<String>) {
     TIPS.lock().unwrap().push((r, text.into()));
 }
+static CLICK_OPEN: AtomicBool = AtomicBool::new(false); // "open by click": the bar was clicked (until the pointer leaves)
 static KILL_ICON: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // the island's kill switch button: x, y, w, h
 static SPEED_ICON: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // where the gauge icon was drawn: x, y, w, h
 static SPEED_BUTTON: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // Start / Stop / Cancel
@@ -459,6 +462,8 @@ fn load_config() {
                 "theme" => cfg.theme = v.parse().unwrap_or(0).min(THEMES.len() as u32 - 1),
                 "speed_single" => cfg.speed_single = v == "1",
                 "kill_switch" => cfg.kill_switch = v == "1",
+                "tooltips" => cfg.tooltips = v == "1",
+                "open_click" => cfg.open_click = v == "1",
                 _ => {}
             }
         }
@@ -488,10 +493,10 @@ fn apply_config(cfg: Config) {
 
 fn save_config(cfg: &Config) {
     let text = format!(
-        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\ngraph_view={}\nposition={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nkill_switch={}\n",
+        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\ngraph_view={}\nposition={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nkill_switch={}\ntooltips={}\nopen_click={}\n",
         cfg.host, cfg.interval_s, cfg.warn_ms, cfg.vpn_match, cfg.graph_min, cfg.bar_traffic as u8,
         cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_windows as u8, cfg.router,
-        cfg.dns_name, cfg.alert_dns as u8, cfg.graph_view, cfg.position, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.kill_switch as u8
+        cfg.dns_name, cfg.alert_dns as u8, cfg.graph_view, cfg.position, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.kill_switch as u8, cfg.tooltips as u8, cfg.open_click as u8
     );
     let _ = std::fs::write(config_path(), text);
 }
@@ -1269,6 +1274,10 @@ unsafe fn draw_tip(g: &Gfx, w: f32, h: f32) {
 
 /// Pointer moved (or left): a new area starts the delay; leaving one hides its tip.
 unsafe fn tip_track(hwnd: HWND) {
+    if !CONFIG.lock().unwrap().tooltips {
+        tip_hide(hwnd);
+        return;
+    }
     let p = *MOUSE.lock().unwrap();
     let under = TIPS.lock().unwrap().iter().find(|t| inside(t.0, p)).map(|t| t.0);
     let shown = *TIP_SHOWN.lock().unwrap();
@@ -2079,7 +2088,9 @@ unsafe fn render_if_changed(hwnd: HWND) {
 
 unsafe fn anim_step(hwnd: HWND) {
     let alert = alert_on();
-    let target = if HOVER.load(Relaxed) || alert || PINNED.load(Relaxed) || speedtest::screen() { 1.0 } else { 0.0 };
+    // Hovering opens it, or (when set to open by click) hovering after a click on the bar.
+    let hovered = HOVER.load(Relaxed) && (!CONFIG.lock().unwrap().open_click || CLICK_OPEN.load(Relaxed));
+    let target = if hovered || alert || PINNED.load(Relaxed) || speedtest::screen() { 1.0 } else { 0.0 };
     let m_target = if alert { 1.0 } else { 0.0 };
     let t = f32::from_bits(ANIM.load(Relaxed));
     let m = f32::from_bits(MODE.load(Relaxed));
@@ -2178,6 +2189,7 @@ unsafe fn hover_check(hwnd: HWND) {
     if inside {
     } else if OUTSIDE_MS.fetch_add(50, Relaxed) + 50 >= CLOSE_DELAY_MS {
         HOVER.store(false, Relaxed);
+        CLICK_OPEN.store(false, Relaxed); // left: next time it takes a click again
         KillTimer(hwnd, TIMER_HOVER);
         SetTimer(hwnd, TIMER_ANIM, 15, None);
     }
@@ -2397,6 +2409,10 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
                 dismiss_alert(hwnd);
                 return 0;
+            }
+            // Set to open by click: a click on the bar opens the island.
+            if CONFIG.lock().unwrap().open_click && f32::from_bits(ANIM.load(Relaxed)) < 0.5 && !CLICK_OPEN.swap(true, Relaxed) {
+                SetTimer(hwnd, TIMER_ANIM, 15, None);
             }
             // Speed test: the gauge icon starts one; on its screen the button cancels / goes back.
             let open = f32::from_bits(ANIM.load(Relaxed)) >= 0.99;
