@@ -136,6 +136,7 @@ const TIMER_ANIM: usize = 2;
 const TIMER_HOVER: usize = 3;
 const CLOSE_DELAY_MS: u32 = 300; // island stays open this long after the mouse leaves
 const TIMER_ALERT: usize = 4;
+const TIMER_TIP: usize = 5; // a tooltip shows when this fires (Windows' tooltip delay)
 const ALERT_SHOW_MS: u32 = 7000; // how long an alert card stays up (longer while the mouse is on it)
 const ALERT_H: f32 = 76.0; // alert card height (same width as the island)
 const ID_SETTINGS: usize = 1001;
@@ -232,6 +233,15 @@ static PINNED: AtomicBool = AtomicBool::new(false); // double-click keeps the is
 static SKIP_UP: AtomicBool = AtomicBool::new(false); // ignore the mouse release that ends a double-click
 static OUTSIDE_MS: AtomicU32 = AtomicU32::new(0);
 static MOUSE: Mutex<(f32, f32)> = Mutex::new((-1.0, -1.0)); // pointer in the widget (client px); -1 when away
+// Tooltips: the areas drawn this frame that have a description, the one waiting for
+// its delay, and the one on screen.
+static TIPS: Mutex<Vec<([f32; 4], String)>> = Mutex::new(Vec::new());
+static TIP_WAIT: Mutex<Option<[f32; 4]>> = Mutex::new(None);
+static TIP_SHOWN: Mutex<Option<[f32; 4]>> = Mutex::new(None);
+/// Says what the area under `r` is, if the pointer rests on it.
+fn tip(r: [f32; 4], text: impl Into<String>) {
+    TIPS.lock().unwrap().push((r, text.into()));
+}
 static KILL_ICON: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // the island's kill switch button: x, y, w, h
 static SPEED_ICON: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // where the gauge icon was drawn: x, y, w, h
 static SPEED_BUTTON: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // Start / Stop / Cancel
@@ -1224,6 +1234,7 @@ unsafe fn draw(g: &Gfx, w: f32, h: f32, e: f32) {
 
     let st = status();
     let m = f32::from_bits(MODE.load(Relaxed));
+    TIPS.lock().unwrap().clear();
     if e < 0.5 {
         draw_pill(g, w, h, &st, 1.0 - e * 2.0);
     } else if m >= 0.5 {
@@ -1232,6 +1243,58 @@ unsafe fn draw(g: &Gfx, w: f32, h: f32, e: f32) {
         draw_speed(g, w, (e * 2.0 - 1.0) * (1.0 - m * 2.0));
     } else {
         draw_island(g, w, &st, (e * 2.0 - 1.0) * (1.0 - m * 2.0));
+    }
+    if e >= 0.99 && m == 0.0 {
+        draw_tip(g, w, h);
+    }
+}
+
+/// The tooltip: a small dark box under the area (above it near the bottom edge).
+unsafe fn draw_tip(g: &Gfx, w: f32, h: f32) {
+    let Some(r) = *TIP_SHOWN.lock().unwrap() else { return };
+    let Some(text) = TIPS.lock().unwrap().iter().find(|t| t.0 == r).map(|t| t.1.clone()) else { return };
+    let k = scale();
+    let res = RES.get().unwrap();
+    let (px, bh) = (7.0 * k, 19.0 * k);
+    let bw = (g.text_width(&text, res.small) + px * 2.0).min(w - 12.0 * k);
+    let mut y = r[1] + r[3] + 4.0 * k;
+    if y + bh > h - 4.0 * k {
+        y = r[1] - 4.0 * k - bh;
+    }
+    let x = (r[0] + r[2] / 2.0 - bw / 2.0).clamp(6.0 * k, w - 6.0 * k - bw);
+    g.fill_round(x, y, bw, bh, 5.0 * k, argb(0x2A2A31, 0.98));
+    g.stroke_round(x, y, bw, bh, 5.0 * k, argb(0xFFFFFF, 0.14));
+    g.text(&text, res.small, x + px, y, bw - px * 2.0, bh, argb(TEXT, 1.0), 0);
+}
+
+/// Pointer moved (or left): a new area starts the delay; leaving one hides its tip.
+unsafe fn tip_track(hwnd: HWND) {
+    let p = *MOUSE.lock().unwrap();
+    let under = TIPS.lock().unwrap().iter().find(|t| inside(t.0, p)).map(|t| t.0);
+    let shown = *TIP_SHOWN.lock().unwrap();
+    if under.is_some() && under == shown {
+        return; // still on the one showing
+    }
+    let waiting = *TIP_WAIT.lock().unwrap();
+    if shown.is_some() {
+        *TIP_SHOWN.lock().unwrap() = None;
+        render(hwnd);
+    }
+    if under != waiting || shown.is_some() {
+        *TIP_WAIT.lock().unwrap() = under;
+        match under {
+            Some(_) => SetTimer(hwnd, TIMER_TIP, windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime(), None), // Windows' own tooltip delay
+            None => KillTimer(hwnd, TIMER_TIP) as usize,
+        };
+    }
+}
+
+/// A click: tips go away, as everywhere in Windows.
+unsafe fn tip_hide(hwnd: HWND) {
+    KillTimer(hwnd, TIMER_TIP);
+    *TIP_WAIT.lock().unwrap() = None;
+    if TIP_SHOWN.lock().unwrap().take().is_some() {
+        render(hwnd);
     }
 }
 
@@ -1342,6 +1405,8 @@ unsafe fn draw_speed(g: &Gfx, w: f32, a: f32) {
             x += seg_w[n];
         }
         *SPEED_MODES.lock().unwrap() = rects;
+    tip(rects[0], "Several connections at once, like most speed tests");
+    tip(rects[1], "One connection, like a single download");
     } else {
         *SPEED_MODES.lock().unwrap() = [[0.0; 4]; 2];
     }
@@ -1630,6 +1695,11 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     g.fill_round(w - pad - chip_w, chip_y, chip_w, chip_h, chip_h / 2.0, argb(chip_bg, chip_a * a));
     let chip_x = w - pad - chip_w;
     draw_lock(g, chip_x + 6.0 * k, chip_y + chip_h / 2.0, state != VpnState::On, argb(chip_fg, a));
+    tip([chip_x, chip_y, chip_w, chip_h], match &vpn {
+        Some(v) if state == VpnState::On => format!("Connected to {}", v.name),
+        _ if state == VpnState::Dropped => "VPN dropped \u{00B7} click the bar to clear".to_string(),
+        _ => "No VPN connected".to_string(),
+    });
     g.text(chip_text, res.small_bold, chip_x + 6.0 * k + lock_w + 2.0 * k, chip_y, chip_w - lock_w - 10.0 * k, chip_h, argb(chip_fg, a), 1);
     // Kill switch button: a shield in a circle; click to switch it (after a confirm card).
     let ks = [chip_x - 5.0 * k - chip_h, chip_y, chip_h, chip_h];
@@ -1639,6 +1709,14 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     g.fill_round(ks[0], ks[1], ks[2], ks[3], chip_h / 2.0, argb(ks_bg, ks_alpha * a));
     draw_shield(g, ks[0] + chip_h / 2.0 - 4.5 * k, chip_y + chip_h / 2.0, ks_mark, argb(ks_color, a));
     *KILL_ICON.lock().unwrap() = ks;
+    tip(ks, match *killswitch::STATE.lock().unwrap() {
+        killswitch::State::Active if killswitch::blocking() => "Kill switch is blocking: no VPN, no internet",
+        killswitch::State::Active => "Kill switch on: only the VPN goes online",
+        killswitch::State::Paused => "Kill switch paused until the VPN is back",
+        killswitch::State::NeedsAdmin => "Kill switch needs admin \u{00B7} click to restart",
+        killswitch::State::Failed => "Kill switch: Windows refused the block",
+        killswitch::State::Off => "Kill switch off \u{00B7} click to turn on",
+    });
     let chip_w = chip_w + chip_h + 5.0 * k; // the header makes room for both
     let header = match LAN.lock().unwrap().clone() {
         Some(l) if !l.name.is_empty() => format!("{}  \u{00B7}  {}", l.kind, l.name),
@@ -1673,15 +1751,25 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
             g.fill_round(x0 + i as f32 * (bw + gap), base - h, bw, h, 1.0 * k, color);
         }
         after_x = x0 + 4.0 * (bw + gap) + 4.0 * k;
+        let quality = match bars { 0 | 1 => "weak", 2 => "fair", 3 => "good", _ => "excellent" };
+        tip([x0 - 2.0 * k, chip_y, 4.0 * (bw + gap) + 3.0 * k, chip_h], format!("Wi-Fi signal: {quality} ({dbm} dBm)"));
     }
     if !router_text.is_empty() {
         g.text(&router_text, res.small, after_x + 4.0 * k, chip_y, router_w, chip_h, argb(router_color, a), 0);
+        tip([after_x + 4.0 * k, chip_y, router_w, chip_h], match ROUTER_MS.load(Relaxed) {
+            -3 => "Your router doesn't answer pings",
+            -1 => "Your router isn't answering",
+            _ => "Ping to your router",
+        });
     }
 
     // Big ping number with status dot and word.
     let (row_y, row_h) = (30.0 * k, 26.0 * k);
     g.dot(pad + 4.0 * k, row_y + row_h / 2.0, 4.0 * k, st.color, a);
     g.text(&st.short, res.big, pad + 13.0 * k, row_y, inner, row_h, argb(TEXT, a), 0);
+    tip([pad, row_y, 13.0 * k + g.text_width(&st.short, res.big), row_h], format!("Ping to {}, every {} s", cfg.host, cfg.interval_s));
+    let word_tw = g.text_width(st.word, res.small_bold) + 2.0 * k;
+    tip([w - pad - word_tw, row_y, word_tw, row_h], format!("Slow above {} ms (set in settings)", cfg.warn_ms));
     // Same 3 px drop as the jitter and server texts, so all three sit on one line next to the big number.
     g.text(st.word, res.small_bold, pad, row_y + 3.0 * k, inner, row_h, argb(st.color, a), 2);
     // Which server the ping goes to, small and grey right after the number.
@@ -1692,6 +1780,7 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
         let jt = format!("jitter {j} ms");
         let jw = g.text_width(&jt, res.small) + 2.0 * k;
         g.text(&jt, res.small, w - pad - word_w - jw, row_y + 3.0 * k, jw, row_h, argb(MUTED, a), 2);
+        tip([w - pad - word_w - jw, row_y, jw, row_h], "Jitter: how much the ping jumps around");
         word_w += jw + 4.0 * k;
     }
     let host_w = (w - pad - word_w - host_x).max(0.0);
@@ -1716,6 +1805,7 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
                 let tag_x = w - pad - tag_w; // right-aligned, like the IP below it
                 g.fill_round(tag_x, vpn_y, tag_w, vpn_h, vpn_h / 2.0, argb(0xFFFFFF, 0.08 * a));
                 g.text(p, res.small, tag_x, vpn_y, tag_w, vpn_h, argb(MUTED, a), 1);
+                tip([tag_x, vpn_y, tag_w, vpn_h], "How the VPN connects (its protocol)");
             }
         }
         None if state == VpnState::Dropped => {
@@ -1738,6 +1828,9 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
             g.text(&l.place, res.small_bold, name_x, loc_y, place_w, vpn_h, argb(TEXT, a), 0);
             let ip_x = name_x + place_w + 8.0 * k;
             g.text(&l.ip, res.small, ip_x, loc_y, (w - pad - ip_x).max(0.0), vpn_h, argb(MUTED, a), 2);
+            let ip_w = g.text_width(&l.ip, res.small) + 2.0 * k;
+            tip([w - pad - ip_w, loc_y, ip_w, vpn_h], "Your public IP: what websites see");
+            tip([name_x, loc_y, place_w, vpn_h], "Where the VPN takes you online");
         }
         (Some(_), None) => g.text("Locating...", res.small, name_x, loc_y, w - pad - name_x, vpn_h, argb(MUTED, a), 0),
         (None, _) => g.text("-", res.small, name_x, loc_y, w - pad - name_x, vpn_h, argb(MUTED, a), 0),
@@ -1770,6 +1863,12 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
         }
     }
     let apps_view = cfg.graph_view == 3;
+    tip([gx, label_y - 2.0 * k, inner, gy + gh - label_y + 4.0 * k], match cfg.graph_view {
+        3 => "Scroll for more apps \u{00B7} click to switch view",
+        1 => "Ping only \u{00B7} click to switch view",
+        2 => "Speeds only \u{00B7} click to switch view",
+        _ => "Ping and speeds \u{00B7} click to switch view",
+    });
     if !apps_view {
         g.line(gx, gy + gh, gx + inner, gy + gh, argb(0xFFFFFF, 0.10 * a), k);
     }
@@ -1871,6 +1970,9 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     let foot_y = FOOT_Y * k;
     let left_w = g.text_width(&footer, res.small) + 4.0 * k;
     g.text(&footer, res.small, pad, foot_y, left_w, 14.0 * k, argb(MUTED, a), 0);
+    if !footer.is_empty() {
+        tip([pad, foot_y - 2.0 * k, left_w, 18.0 * k], format!("Average ping and lost pings, last {} min", cfg.graph_min));
+    }
     let (up, down) = (speed(UP_BPS.load(Relaxed)), speed(DOWN_BPS.load(Relaxed)));
     let right_x = pad + left_w + 6.0 * k;
     let icon_w = 16.0 * k;
@@ -1878,10 +1980,13 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     // "↑ 3 KB · ↓ 2 KB"
     let right = format!("\u{2191} {up} \u{00B7} \u{2193} {down}");
     g.text(&right, res.small, right_x, foot_y, (right_end - right_x).max(0.0), 14.0 * k, argb(MUTED, a), 2);
+    let right_w = g.text_width(&right, res.small) + 2.0 * k;
+    tip([right_end - right_w, foot_y - 2.0 * k, right_w, 18.0 * k], "Upload and download right now");
 
     // Speed test: a small gauge icon at the right end (a bit bigger area to click).
     let icon = [w - pad - icon_w - 3.0 * k, foot_y - 4.0 * k, icon_w + 6.0 * k, 22.0 * k];
     *SPEED_ICON.lock().unwrap() = icon;
+    tip(icon, "Speed test");
     let hot = mouse_over(icon);
     if hot {
         g.fill_round(icon[0], icon[1] + 1.0 * k, icon[2], icon[3] - 2.0 * k, 7.0 * k, argb(0xFFFFFF, 0.10 * a));
@@ -2068,6 +2173,7 @@ unsafe fn hover_check(hwnd: HWND) {
     } else {
         *MOUSE.lock().unwrap() = (-1.0, -1.0);
         redraw_if_hot_changed(hwnd);
+        tip_track(hwnd);
     }
     if inside {
     } else if OUTSIDE_MS.fetch_add(50, Relaxed) + 50 >= CLOSE_DELAY_MS {
@@ -2200,6 +2306,15 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     match msg {
         WM_TIMER if wp == TIMER_WATCH => watch(hwnd),
         WM_TIMER if wp == TIMER_ANIM => anim_step(hwnd),
+        WM_TIMER if wp == TIMER_TIP => {
+            KillTimer(hwnd, TIMER_TIP);
+            let p = *MOUSE.lock().unwrap();
+            let waiting = TIP_WAIT.lock().unwrap().take();
+            if let Some(r) = waiting.filter(|r| inside(*r, p)) {
+                *TIP_SHOWN.lock().unwrap() = Some(r);
+                render(hwnd);
+            }
+        }
         WM_APP_ALERT => {
             // Show the newest; if several came at once, the last one wins.
             if let Some(al) = std::mem::take(&mut *ALERTS.lock().unwrap()).pop() {
@@ -2251,6 +2366,7 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             OUTSIDE_MS.store(0, Relaxed);
             *MOUSE.lock().unwrap() = ((lp & 0xFFFF) as i16 as f32, ((lp >> 16) & 0xFFFF) as i16 as f32);
             redraw_if_hot_changed(hwnd);
+            tip_track(hwnd);
             if !HOVER.swap(true, Relaxed) {
                 SetTimer(hwnd, TIMER_HOVER, 50, None);
                 SetTimer(hwnd, TIMER_ANIM, 15, None);
@@ -2267,6 +2383,7 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return 0;
             }
             let p = ((lp & 0xFFFF) as i16 as f32, ((lp >> 16) & 0xFFFF) as i16 as f32);
+            tip_hide(hwnd);
             // A click on an alert card closes it; its button (if any) does its job first.
             if alert_on() {
                 if inside(*ALERT_BUTTON.lock().unwrap(), p) {
