@@ -1920,7 +1920,8 @@ unsafe fn anim_step(hwnd: HWND) {
     let m_next = if t == 0.0 {
         m_target
     } else if target == 1.0 {
-        if m_target > m { (m + step).min(1.0) } else { (m - step).max(0.0) }
+        // (Same as above: already the alert card, stay; stepping down made it hiccup on hover.)
+        if m_target > m { (m + step).min(1.0) } else if m_target < m { (m - step).max(0.0) } else { m }
     } else {
         m
     };
