@@ -5,10 +5,13 @@
 #![windows_subsystem = "windows"]
 
 mod apps;
+mod check;
+mod day;
 mod killswitch;
 mod lan;
 mod leak;
 mod outage;
+mod report;
 mod settings;
 mod signin;
 mod speedtest;
@@ -75,6 +78,8 @@ const POSITIONS: [(&str, i32, bool); 6] = [
 const ANIM_MS: f32 = 180.0; // pill <-> island animation time
 const GRAPH_MAX_MIN: u32 = 30; // longest graph span the settings allow (minutes)
 const GRAPH_BUCKETS: usize = 90; // points drawn across the graph
+const GRAPH_VIEWS: u32 = 5; // see Config::graph_view
+const FOLLOW_MOUSE: u32 = 99; // Config::screen: whichever screen the pointer is on
 const PING_TIMEOUT_MS: u32 = 2000;
 // VPN location: looked up from the public IP while a VPN is connected.
 const LOCATION_HOST: &str = "ipinfo.io";
@@ -163,9 +168,10 @@ struct Config {
     alert_weak: bool,    // notify when the Wi-Fi signal stays weak
     alert_router: bool,  // notify when the router stops / starts answering
     alert_daily: bool,   // a summary card of yesterday when a new day starts
-    graph_view: u32,     // island graph: 0 = ping + traffic, 1 = ping, 2 = traffic, 3 = apps (click the graph to switch)
+    graph_view: u32,     // island graph: 0 = ping + traffic, 1 = ping, 2 = traffic, 3 = apps, 4 = last 24 hours (click the graph to switch)
     position: u32,       // where the bar sits: see POSITIONS
-    screen: u32,         // which screen: 0 = the main one, n = screen n from the left (see work_area)
+    screen: u32,         // which screen: 0 = the main one, n = the nth other one, FOLLOW_MOUSE (see work_area)
+    more_hosts: [String; 2], // other servers to ping, for the island only; empty = none
     accent: u32,         // index into ACCENTS
     see_through: u32,    // % the glass lets the desktop show through
     theme: u32,          // index into THEMES
@@ -181,7 +187,7 @@ struct Config {
 }
 
 static CONFIG: Mutex<Config> =
-    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, alert_weak: true, alert_router: true, alert_daily: true, graph_view: 0, position: 0, screen: 0, accent: 0, see_through: 8, theme: 0, speed_single: false, speed_quick: false, kill_switch: false, tooltips: true, open_click: false, ks_allow: Vec::new(), ks_block: Vec::new(), ks_keep: false, admin_start: String::new() });
+    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, alert_weak: true, alert_router: true, alert_daily: true, graph_view: 0, position: 0, screen: 0, more_hosts: [String::new(), String::new()], accent: 0, see_through: 8, theme: 0, speed_single: false, speed_quick: false, kill_switch: false, tooltips: true, open_click: false, ks_allow: Vec::new(), ks_block: Vec::new(), ks_keep: false, admin_start: String::new() });
 static TRAFFIC: Mutex<VecDeque<(Instant, u64, u64)>> = Mutex::new(VecDeque::new()); // (when, up B/s, down B/s), every second
 static DNS_DOWN: AtomicBool = AtomicBool::new(false); // lookups failing while the ping works
 static PING_THREAD: OnceLock<std::thread::Thread> = OnceLock::new(); // woken early when settings change
@@ -238,6 +244,38 @@ const PROTOCOLS: &[(&str, &str)] = &[
     ("forticlient", "FortiClient"),
     ("zerotier", "ZeroTier"),
 ];
+/// The other servers' pings, by their place in Config::more_hosts.
+struct More {
+    host: String, // the one these pings are to
+    ms: i32,      // like PING_MS
+    history: VecDeque<(Instant, i32)>,
+}
+static MORE: Mutex<[More; 2]> = Mutex::new([const { More { host: String::new(), ms: -2, history: VecDeque::new() } }; 2]);
+static SHOWN_SERVER: AtomicU32 = AtomicU32::new(0); // which server the island shows, in servers()
+static SERVER_AREA: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // the island's ping, to click to the next server
+
+/// The servers the island can show: the main one (None), then the others that are set.
+fn servers(cfg: &Config) -> Vec<Option<usize>> {
+    std::iter::once(None).chain((0..2).filter(|&i| !cfg.more_hosts[i].is_empty()).map(Some)).collect()
+}
+/// The one it shows now.
+fn shown_server(cfg: &Config) -> Option<usize> {
+    servers(cfg).get(SHOWN_SERVER.load(Relaxed) as usize).copied().flatten()
+}
+/// To the next server (or back again).
+fn step_server(back: bool) {
+    let n = servers(&CONFIG.lock().unwrap()).len() as u32;
+    let now = SHOWN_SERVER.load(Relaxed).min(n - 1);
+    SHOWN_SERVER.store((now + if back { n - 1 } else { 1 }) % n, Relaxed);
+}
+/// A server's pings so far.
+fn history_of(server: Option<usize>) -> Vec<(Instant, i32)> {
+    match server {
+        None => HISTORY.lock().unwrap().iter().copied().collect(),
+        Some(i) => MORE.lock().unwrap()[i].history.iter().copied().collect(),
+    }
+}
+
 static KICK: AtomicBool = AtomicBool::new(false); // wake the ping thread early
 static WANT_VISIBLE: AtomicBool = AtomicBool::new(true);
 static HOVER: AtomicBool = AtomicBool::new(false);
@@ -458,6 +496,8 @@ fn load_config() {
             let v = v.trim();
             match k.trim() {
                 "host" if !v.is_empty() => cfg.host = v.into(),
+                "host2" => cfg.more_hosts[0] = v.into(),
+                "host3" => cfg.more_hosts[1] = v.into(),
                 "interval" => cfg.interval_s = v.parse().unwrap_or(2).clamp(1, 3600),
                 "warn" => cfg.warn_ms = v.parse().unwrap_or(150).clamp(1, 10000),
                 "vpn_match" => cfg.vpn_match = v.into(),
@@ -473,7 +513,7 @@ fn load_config() {
                 "alert_weak" => cfg.alert_weak = v == "1",
                 "alert_router" => cfg.alert_router = v == "1",
                 "alert_daily" => cfg.alert_daily = v == "1",
-                "graph_view" => cfg.graph_view = v.parse().unwrap_or(0).min(3),
+                "graph_view" => cfg.graph_view = v.parse().unwrap_or(0).min(GRAPH_VIEWS - 1),
                 "position" => cfg.position = v.parse().unwrap_or(0).min(POSITIONS.len() as u32 - 1),
                 "screen" => cfg.screen = v.parse().unwrap_or(0),
                 "accent" => cfg.accent = v.parse().unwrap_or(0).min(ACCENTS.len() as u32 - 1),
@@ -517,8 +557,8 @@ fn apply_config(cfg: Config) {
 
 fn save_config(cfg: &Config) {
     let text = format!(
-        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\nalert_weak={}\nalert_router={}\nalert_daily={}\ngraph_view={}\nposition={}\nscreen={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nspeed_quick={}\nkill_switch={}\ntooltips={}\nopen_click={}\nks_allow={}\nks_block={}\nks_keep={}\nadmin_start={}\n",
-        cfg.host, cfg.interval_s, cfg.warn_ms, cfg.vpn_match, cfg.graph_min, cfg.bar_traffic as u8,
+        "host={}\nhost2={}\nhost3={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\nalert_weak={}\nalert_router={}\nalert_daily={}\ngraph_view={}\nposition={}\nscreen={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nspeed_quick={}\nkill_switch={}\ntooltips={}\nopen_click={}\nks_allow={}\nks_block={}\nks_keep={}\nadmin_start={}\n",
+        cfg.host, cfg.more_hosts[0], cfg.more_hosts[1], cfg.interval_s, cfg.warn_ms, cfg.vpn_match, cfg.graph_min, cfg.bar_traffic as u8,
         cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_windows as u8, cfg.router,
         cfg.dns_name, cfg.alert_dns as u8, cfg.alert_weak as u8, cfg.alert_router as u8, cfg.alert_daily as u8, cfg.graph_view, cfg.position, cfg.screen, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.speed_quick as u8, cfg.kill_switch as u8, cfg.tooltips as u8, cfg.open_click as u8, cfg.ks_allow.join("|"), cfg.ks_block.join("|"), cfg.ks_keep as u8, cfg.admin_start
     );
@@ -821,8 +861,7 @@ const WEAK_FOR_S: u64 = 30; // weak this long before the alert
 const ROUTER_DOWN_AFTER: u32 = 3; // missed router pings in a row before "Router isn't answering"
 
 /// Jitter: average difference between back-to-back successful pings over the last `secs` seconds.
-fn jitter_ms(secs: u64) -> Option<i32> {
-    let h = HISTORY.lock().unwrap();
+fn jitter_ms(h: &[(Instant, i32)], secs: u64) -> Option<i32> {
     let now = Instant::now();
     let ok: Vec<i32> =
         h.iter().filter(|(t, m)| *m >= 0 && now.duration_since(*t).as_secs() <= secs).map(|(_, m)| *m).collect();
@@ -897,6 +936,34 @@ fn dns_loop() {
     }
 }
 
+/// Pings the other servers. They never raise alerts or count as outages: a game
+/// server that ignores pings says nothing about the internet.
+fn more_loop() {
+    let icmp = unsafe { IcmpCreateFile() };
+    loop {
+        let cfg = CONFIG.lock().unwrap().clone();
+        for (i, host) in cfg.more_hosts.iter().enumerate() {
+            let changed = MORE.lock().unwrap()[i].host != *host;
+            if changed {
+                MORE.lock().unwrap()[i] = More { host: host.clone(), ms: -2, history: VecDeque::new() };
+            }
+            if host.is_empty() || icmp == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            let ms = ping_once(icmp, host, PING_TIMEOUT_MS);
+            let mut more = MORE.lock().unwrap();
+            let now = Instant::now();
+            let keep = Duration::from_secs(GRAPH_MAX_MIN as u64 * 60);
+            more[i].ms = ms;
+            more[i].history.push_back((now, ms));
+            while more[i].history.front().is_some_and(|(t, _)| now.duration_since(*t) > keep) {
+                more[i].history.pop_front();
+            }
+        }
+        std::thread::sleep(Duration::from_secs(cfg.interval_s.max(1) as u64));
+    }
+}
+
 fn ping_loop() {
     let icmp = unsafe { IcmpCreateFile() };
     lan::init_thread();
@@ -912,6 +979,7 @@ fn ping_loop() {
         let ms = if icmp == INVALID_HANDLE_VALUE { -1 } else { ping_once(icmp, &cfg.host, PING_TIMEOUT_MS) };
         PING_MS.store(ms, Relaxed);
         usage::ping(ms); // for the day's average
+        day::add(ms);
         {
             // Keep the longest span the graph can show, so changing the setting keeps old data.
             let mut h = HISTORY.lock().unwrap();
@@ -1104,6 +1172,19 @@ fn status() -> Status {
         0 => Status { color: GOOD, short: "<1 ms".into(), word: "Good" },
         ms if ms > warn => Status { color: SLOW, short: format!("{ms} ms"), word: "Slow" },
         ms => Status { color: GOOD, short: format!("{ms} ms"), word: "Good" },
+    }
+}
+
+/// The same for one of the other servers.
+fn more_status(i: usize) -> Status {
+    let warn = CONFIG.lock().unwrap().warn_ms as i32;
+    match MORE.lock().unwrap()[i].ms {
+        -2 => Status { color: WAITING, short: "...".into(), word: "Checking" },
+        ms if ms < 0 => Status { color: BAD, short: "no reply".into(), word: "No reply" },
+        ms => {
+            let short = if ms == 0 { "<1 ms".into() } else { format!("{ms} ms") };
+            if ms > warn { Status { color: SLOW, short, word: "Slow" } } else { Status { color: GOOD, short, word: "Good" } }
+        }
     }
 }
 
@@ -1761,6 +1842,14 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     let inner = w - pad * 2.0;
     let cfg = CONFIG.lock().unwrap().clone();
     let vpn = VPN_NAME.lock().unwrap().clone();
+    // The ping, its graph and average are for the server picked by clicking the ping.
+    // (The 24-hour graph is always the main server's.)
+    let server = shown_server(&cfg);
+    let other = server.map(more_status);
+    let st = other.as_ref().unwrap_or(st);
+    let host = server.map_or(cfg.host.clone(), |i| cfg.more_hosts[i].clone());
+    let pings = history_of(server);
+    let several = servers(&cfg).len() > 1;
 
     // Header: what we ping, and a VPN chip on the right.
     let state = vpn_state();
@@ -1863,9 +1952,12 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
 
     // Big ping number with status dot and word.
     let (row_y, row_h) = (30.0 * k, 26.0 * k);
+    if several && mouse_over(*SERVER_AREA.lock().unwrap()) {
+        let r = *SERVER_AREA.lock().unwrap();
+        g.fill_round(r[0], r[1], r[2], r[3], 7.0 * k, argb(0xFFFFFF, 0.07 * a));
+    }
     g.dot(pad + 4.0 * k, row_y + row_h / 2.0, 4.0 * k, st.color, a);
     g.text(&st.short, res.big, pad + 13.0 * k, row_y, inner, row_h, argb(TEXT, a), 0);
-    tip([pad, row_y, 13.0 * k + g.text_width(&st.short, res.big), row_h], format!("Ping to {}, every {} s", cfg.host, cfg.interval_s));
     let word_tw = g.text_width(st.word, res.small_bold) + 2.0 * k;
     tip([w - pad - word_tw, row_y, word_tw, row_h], format!("Slow above {} ms (set in settings)", cfg.warn_ms));
     // Same 3 px drop as the jitter and server texts, so all three sit on one line next to the big number.
@@ -1873,7 +1965,7 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     // Which server the ping goes to, small and grey right after the number.
     let host_x = pad + 13.0 * k + g.text_width(&st.short, res.big) + 2.0 * k;
     let mut word_w = g.text_width(st.word, res.small_bold) + 4.0 * k;
-    if let Some(j) = jitter_ms(cfg.graph_min.max(1) as u64 * 60) {
+    if let Some(j) = jitter_ms(&pings, cfg.graph_min.max(1) as u64 * 60) {
         // How much the ping jumps around (average change between pings).
         let jt = format!("jitter {j} ms");
         let jw = g.text_width(&jt, res.small) + 2.0 * k;
@@ -1882,10 +1974,22 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
         word_w += jw + 4.0 * k;
     }
     let host_w = (w - pad - word_w - host_x).max(0.0);
-    let host_text = format!("to {}", cfg.host);
-    // Only when it fits whole: a cut-off "to..." says nothing.
-    if g.text_width(&host_text, res.small) <= host_w {
+    let host_text = format!("to {host}");
+    // Only when it fits whole: a cut-off "to..." says nothing. (With several servers it
+    // has to say which one this is, so then even a cut-off name helps.)
+    let host_tw = g.text_width(&host_text, res.small) + 2.0 * k;
+    let mut ping_end = host_x;
+    if host_tw <= host_w || (several && host_w > 40.0 * k) {
         g.text(&host_text, res.small, host_x, row_y + 3.0 * k, host_w, row_h, argb(MUTED, a), 0);
+        ping_end += host_tw.min(host_w);
+    }
+    let area = [pad - 4.0 * k, row_y, ping_end - pad + 8.0 * k, row_h];
+    if several {
+        *SERVER_AREA.lock().unwrap() = area;
+        tip(area, format!("Ping to {host} \u{00B7} click for the next server"));
+    } else {
+        *SERVER_AREA.lock().unwrap() = [0.0; 4];
+        tip(area, format!("Ping to {host}, every {} s", cfg.interval_s));
     }
 
     // VPN row: connection name in green, then a small protocol label.
@@ -1943,9 +2047,17 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     let now = Instant::now();
     let history: Vec<i32>;
     let mut buckets: Vec<Option<i32>> = vec![None; GRAPH_BUCKETS];
-    {
-        let h = HISTORY.lock().unwrap();
-        let recent: Vec<(f32, i32)> = h
+    let day_view = cfg.graph_view == 4;
+    if day_view {
+        // The last 24 hours: each part's average, so the slow times of day stand out;
+        // red where most pings were lost.
+        buckets = day::parts(GRAPH_BUCKETS)
+            .iter()
+            .map(|p| if p.empty() { None } else if p.loss() > 50 { Some(-1) } else { p.avg() })
+            .collect();
+        history = buckets.iter().flatten().copied().collect();
+    } else {
+        let recent: Vec<(f32, i32)> = pings
             .iter()
             .map(|&(t, ms)| (now.duration_since(t).as_secs_f32(), ms))
             .filter(|&(age, _)| age <= span)
@@ -1963,6 +2075,7 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     let apps_view = cfg.graph_view == 3;
     tip([gx, label_y - 2.0 * k, inner, gy + gh - label_y + 4.0 * k], match cfg.graph_view {
         3 => "Scroll for more apps \u{00B7} click to switch view",
+        4 => "Ping over 24 hours \u{00B7} click to switch view",
         1 => "Ping only \u{00B7} click to switch view",
         2 => "Speeds only \u{00B7} click to switch view",
         _ => "Ping and speeds \u{00B7} click to switch view",
@@ -1973,7 +2086,7 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     let top = history.iter().copied().max().unwrap_or(0).max(cfg.warn_ms as i32) as f32 * 1.15;
     let step = inner / (GRAPH_BUCKETS - 1) as f32;
     let (show_ping, show_traffic) = match cfg.graph_view {
-        1 => (true, false),
+        1 | 4 => (true, false),
         2 => (false, true),
         3 => (false, false),
         _ => (true, true),
@@ -1987,7 +2100,7 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
         let used_text = format!("Since PC start  {}", usage::size(used));
         g.text(&used_text, res.small, gx, label_y, inner / 2.0 + 10.0 * k, 12.0 * k, argb(MUTED, 0.75 * a), 0);
         if !show_traffic {
-            g.text("ping only", res.small, gx + inner / 2.0, label_y, inner / 2.0, 12.0 * k, argb(MUTED, 0.55 * a), 2);
+            g.text(if day_view { "last 24 hours" } else { "ping only" }, res.small, gx + inner / 2.0, label_y, inner / 2.0, 12.0 * k, argb(MUTED, 0.55 * a), 2);
         }
     }
 
@@ -2065,11 +2178,15 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
         let avg = if ok.is_empty() { "-".into() } else { format!("{} ms", ok.iter().sum::<i32>() / ok.len() as i32) };
         footer = format!("avg {avg} \u{00B7} loss {loss}%");
     }
+    if day_view {
+        let t = day::total();
+        footer = format!("avg {} \u{00B7} loss {}%", t.avg().map_or("-".into(), |a| format!("{a} ms")), t.loss());
+    }
     let foot_y = FOOT_Y * k;
     let left_w = g.text_width(&footer, res.small) + 4.0 * k;
     g.text(&footer, res.small, pad, foot_y, left_w, 14.0 * k, argb(MUTED, a), 0);
     if !footer.is_empty() {
-        tip([pad, foot_y - 2.0 * k, left_w, 18.0 * k], format!("Average ping and lost pings, last {} min", cfg.graph_min));
+        tip([pad, foot_y - 2.0 * k, left_w, 18.0 * k], if day_view { "Average ping and lost pings, last 24 hours".into() } else { format!("Average ping and lost pings, last {} min", cfg.graph_min) });
     }
     let (up, down) = (speed(UP_BPS.load(Relaxed)), speed(DOWN_BPS.load(Relaxed)));
     let right_x = pad + left_w + 6.0 * k;
@@ -2092,35 +2209,59 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     draw_gauge_icon(g, icon[0] + icon[2] / 2.0, foot_y + 10.0 * k, argb(if hot { TEXT } else { MUTED }, a));
 }
 
-/// The work areas (screen minus taskbar) of all screens, left to right.
+/// A screen's work area (without the taskbar), and whether it's the main one.
+unsafe fn screen_info(mon: HMONITOR) -> Option<(RECT, bool)> {
+    let mut info: MONITORINFO = zeroed();
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    (GetMonitorInfoW(mon, &mut info) != 0).then_some((info.rcWork, info.dwFlags & 1 /* MONITORINFOF_PRIMARY */ != 0))
+}
+
+/// The work areas of all screens: the main one, then the others from left to right.
 pub fn screens() -> Vec<RECT> {
     unsafe extern "system" fn each(mon: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
-        let mut info: MONITORINFO = unsafe { zeroed() };
-        info.cbSize = size_of::<MONITORINFO>() as u32;
-        if unsafe { GetMonitorInfoW(mon, &mut info) } != 0 {
-            unsafe { (*(data as *mut Vec<RECT>)).push(info.rcWork) };
+        if let Some(s) = screen_info(mon) {
+            (*(data as *mut Vec<(RECT, bool)>)).push(s);
         }
         1
     }
-    let mut list: Vec<RECT> = Vec::new();
-    unsafe { EnumDisplayMonitors(null_mut(), null(), Some(each), &mut list as *mut Vec<RECT> as LPARAM) };
-    list.sort_by_key(|r| (r.left, r.top));
-    list
+    let mut list: Vec<(RECT, bool)> = Vec::new();
+    unsafe { EnumDisplayMonitors(null_mut(), null(), Some(each), &mut list as *mut Vec<(RECT, bool)> as LPARAM) };
+    list.sort_by_key(|(r, main)| (!main, r.left, r.top));
+    list.into_iter().map(|(r, _)| r).collect()
 }
 
-/// Where the bar goes: the main screen's work area (0), or screen n from the left.
-/// A screen that isn't there any more (unplugged) falls back to the main one.
+/// "Follow mouse": the screen the pointer was last seen on (see follow_mouse).
+static MOUSE_SCREEN: AtomicIsize = AtomicIsize::new(0);
+
+/// Where the bar goes. A screen that isn't there (any more) falls back to the main one.
 fn work_area(screen: u32) -> RECT {
-    if screen > 0 {
-        if let Some(r) = screens().get(screen as usize - 1) {
-            return *r;
-        }
+    let picked = match screen {
+        0 => None,
+        FOLLOW_MOUSE => unsafe { screen_info(MOUSE_SCREEN.load(Relaxed) as HMONITOR) }.map(|s| s.0),
+        n => screens().get(n as usize).copied(),
+    };
+    if let Some(r) = picked {
+        return r;
     }
     let mut wa: RECT = unsafe { zeroed() };
     unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as *mut c_void, 0) };
     wa
 }
 
+/// Moves the bar along when the pointer has gone to another screen.
+unsafe fn follow_mouse(hwnd: HWND) {
+    if CONFIG.lock().unwrap().screen != FOLLOW_MOUSE {
+        return;
+    }
+    let mut pt: POINT = zeroed();
+    if GetCursorPos(&mut pt) == 0 {
+        return;
+    }
+    let now = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) as isize;
+    if MOUSE_SCREEN.swap(now, Relaxed) != now {
+        render(hwnd);
+    }
+}
 /// Draws the widget into a per-pixel-alpha bitmap and puts it on screen,
 /// anchored to the bottom-right corner above the clock.
 unsafe fn render(hwnd: HWND) {
@@ -2280,6 +2421,8 @@ unsafe fn redraw_if_hot_changed(hwnd: HWND) {
         1
     } else if mouse_over(*KILL_ICON.lock().unwrap()) {
         10
+    } else if mouse_over(*SERVER_AREA.lock().unwrap()) {
+        11
     } else {
         0
     };
@@ -2320,6 +2463,7 @@ fn fullscreen_app_running() -> bool {
 }
 
 unsafe fn watch(hwnd: HWND) {
+    follow_mouse(hwnd);
     let show = WANT_VISIBLE.load(Relaxed) && !fullscreen_app_running();
     let visible = IsWindowVisible(hwnd) != 0;
     if show && !visible {
@@ -2537,6 +2681,11 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 killswitch::confirm();
                 return 0;
             }
+            if open && !speedtest::screen() && inside(*SERVER_AREA.lock().unwrap(), p) {
+                step_server(false);
+                render(hwnd);
+                return 0;
+            }
             if open && speedtest::screen() {
                 if inside(*SPEED_BUTTON.lock().unwrap(), p) {
                     speedtest::press();
@@ -2559,7 +2708,7 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let (cx, cy) = ((lp & 0xFFFF) as i16 as f32, ((lp >> 16) & 0xFFFF) as i16 as f32);
             if f32::from_bits(ANIM.load(Relaxed)) >= 0.99 && cy >= (GRAPH_LABEL_Y - 2.0) * k && cy <= (GRAPH_Y + GRAPH_H + 2.0) * k && cx >= 0.0 {
                 let mut cfg = CONFIG.lock().unwrap().clone();
-                cfg.graph_view = (cfg.graph_view + 1) % 4;
+                cfg.graph_view = (cfg.graph_view + 1) % GRAPH_VIEWS;
                 apply_config(cfg);
                 render(hwnd);
                 return 0;
@@ -2579,8 +2728,13 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let cy = ((lp >> 16) & 0xFFFF) as i16 as f32;
             if f32::from_bits(ANIM.load(Relaxed)) >= 0.99 && !alert_on() && !speedtest::screen() && cy >= (GRAPH_LABEL_Y - 2.0) * k && cy <= (GRAPH_Y + GRAPH_H + 2.0) * k {
                 let mut cfg = CONFIG.lock().unwrap().clone();
-                cfg.graph_view = (cfg.graph_view + 3) % 4;
+                cfg.graph_view = (cfg.graph_view + GRAPH_VIEWS - 1) % GRAPH_VIEWS;
                 apply_config(cfg);
+            }
+            // ... or the server.
+            let p = ((lp & 0xFFFF) as i16 as f32, cy);
+            if f32::from_bits(ANIM.load(Relaxed)) >= 0.99 && !alert_on() && !speedtest::screen() && inside(*SERVER_AREA.lock().unwrap(), p) {
+                step_server(true);
             }
             SKIP_UP.store(true, Relaxed);
             PINNED.fetch_xor(true, Relaxed);
@@ -2616,10 +2770,12 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_ENDSESSION => {
             // Windows is shutting down / signing out
             usage::save();
+            day::save();
             outage::close_all();
         }
         WM_DESTROY => {
             usage::save();
+            day::save();
             outage::close_all();
             Shell_NotifyIconW(NIM_DELETE, &tray_data(hwnd));
             PostQuitMessage(0);
@@ -2710,7 +2866,9 @@ fn main() {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         add_tray(hwnd);
         SetTimer(hwnd, TIMER_WATCH, 1000, None);
+        day::load();
         std::thread::spawn(ping_loop);
+        std::thread::spawn(more_loop);
         std::thread::spawn(location_loop);
         usage::load();
     speedtest::load();

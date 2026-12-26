@@ -54,6 +54,7 @@ const PAGES: &[Page] = &[
     Page { name: "Appearance", icon: 0xE790, color: 0xFF7AC6, subtitle: "Colours and glass" },
     Page { name: "Kill switch", icon: 0xEA18, color: VPN_ON, subtitle: "No internet without the VPN" },
     Page { name: "App access", icon: 0xE71D, color: 0x6FA8FF, subtitle: "Apps the kill switch lets through, and apps kept offline" },
+    Page { name: "Find problems", icon: 0xE9D9, color: 0x3BDDE6, subtitle: "Find out where and when the internet is slow" },
 ];
 
 #[derive(Clone, Copy)]
@@ -65,6 +66,7 @@ enum Ctl {
     Button(&'static str), // a push button with this label (see press())
     App(usize),           // a program the kill switch lets through: index into ks_allow, with a Remove button
     Blocked(usize),       // a program that never gets online: index into ks_block, likewise
+    Day,                  // the last 24 hours of pings as small bars
     Chart,                // the speed test results as small bars, oldest to newest
     Choice(usize),        // one of a few options, ‹ › to step through them: index into CHOICES / State::choice
 }
@@ -78,6 +80,8 @@ struct Row {
 
 const ROWS: &[Row] = &[
     Row { page: 0, title: "Server", desc: "IP address or name to ping", ctl: Ctl::Text(0) },
+    Row { page: 0, title: "Second server", desc: "Click the ping to switch", ctl: Ctl::Text(4) },
+    Row { page: 0, title: "Third server", desc: "Empty if not needed", ctl: Ctl::Text(5) },
     Row { page: 0, title: "Router", desc: "Empty finds it automatically", ctl: Ctl::Text(2) },
     Row { page: 0, title: "DNS test name", desc: "Checks that websites load", ctl: Ctl::Text(3) },
     Row { page: 0, title: "Check every", desc: "How often a ping is sent", ctl: Ctl::Slider(0) },
@@ -146,6 +150,15 @@ const ROWS: &[Row] = &[
     Row { page: 9, title: "", desc: "", ctl: Ctl::Blocked(3) },
     Row { page: 9, title: "", desc: "", ctl: Ctl::Blocked(4) },
     Row { page: 9, title: "", desc: "", ctl: Ctl::Blocked(5) },
+    // Find problems: the check and its results (once there are any), the day, the report.
+    Row { page: 10, title: "Where is it slow?", desc: "", ctl: Ctl::Button("Check now") },
+    Row { page: 10, title: "", desc: "", ctl: Ctl::Info(20) },
+    Row { page: 10, title: "", desc: "", ctl: Ctl::Info(21) },
+    Row { page: 10, title: "", desc: "", ctl: Ctl::Info(22) },
+    Row { page: 10, title: "", desc: "", ctl: Ctl::Info(23) },
+    Row { page: 10, title: "", desc: "", ctl: Ctl::Info(24) },
+    Row { page: 10, title: "", desc: "", ctl: Ctl::Day },
+    Row { page: 10, title: "Report", desc: "Outages, speed tests, ping", ctl: Ctl::Button("Save file") },
 ];
 
 struct SliderDef {
@@ -168,13 +181,34 @@ fn choice_options(i: usize) -> Vec<&'static str> {
         0 => POSITIONS.iter().map(|p| p.0).collect(),
         1 => ACCENTS.iter().map(|a| a.0).collect(),
         3 => vec!["On hover", "On click"],
-        4 => SCREENS[..=crate::screens().len().clamp(1, SCREENS.len() - 1)].to_vec(),
+        4 => screen_names(),
         _ => THEMES.to_vec(),
     }
 }
 const CHOICES: usize = 5;
-/// Screen choices: the main one, then each screen from the left (as many as there are).
-const SCREENS: [&str; 7] = ["Main screen", "Screen 1", "Screen 2", "Screen 3", "Screen 4", "Screen 5", "Screen 6"];
+/// Screen choices, in the order of Config::screen; "Follow mouse" comes after the last.
+const SCREENS: [&str; 6] = ["Main screen", "Second screen", "Third screen", "Fourth screen", "Fifth screen", "Sixth screen"];
+
+/// As many as there are (at least two, and the one chosen even while it's unplugged).
+fn screen_names() -> Vec<&'static str> {
+    let chosen = match CONFIG.lock().unwrap().screen {
+        FOLLOW_MOUSE => 0,
+        n => n as usize + 1,
+    };
+    let n = crate::screens().len().max(chosen).clamp(2, SCREENS.len());
+    let mut list = SCREENS[..n].to_vec();
+    list.push("Follow mouse");
+    list
+}
+/// Config::screen as a place in that list ...
+fn screen_choice(screen: u32) -> u32 {
+    let last = screen_names().len() as u32 - 1;
+    if screen == FOLLOW_MOUSE { last } else { screen.min(last - 1) }
+}
+/// ... and back.
+fn screen_picked(choice: u32) -> u32 {
+    if choice as usize + 1 >= screen_names().len() { FOLLOW_MOUSE } else { choice }
+}
 
 // ---- State (UI thread only) ----
 struct State {
@@ -183,13 +217,13 @@ struct State {
     drag: Option<usize>,  // slider being dragged
     value: [u32; 4],
     toggles: [bool; 14],
-    edits: [HWND; 4],
+    edits: [HWND; 6],
     choice: [u32; CHOICES],
 }
 
 thread_local! {
     static ST: RefCell<State> = const {
-        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2, 8], toggles: [false; 14], edits: [null_mut(); 4], choice: [0; CHOICES] })
+        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2, 8], toggles: [false; 14], edits: [null_mut(); 6], choice: [0; CHOICES] })
     };
 }
 
@@ -306,6 +340,7 @@ fn shown(r: &Row) -> bool {
         Ctl::Chart => speedtest::RESULTS.lock().unwrap().len() >= 2, // a chart needs two results
         Ctl::Button("Turn on") => !apps::exact(),       // ... off: the button to turn it on
         Ctl::App(n) => n < CONFIG.lock().unwrap().ks_allow.len(),
+        Ctl::Info(20..=24) => check::done(),
         Ctl::Blocked(n) => n < CONFIG.lock().unwrap().ks_block.len(),
         _ => true,
     }
@@ -380,14 +415,16 @@ unsafe fn draw(g: &Gfx) {
         g.fill_round(x, y, w, h, 6.0 * k, argb(CARD, 1.0));
         g.stroke_round(x, y, w, h, 6.0 * k, argb(CARD_EDGE, 1.0));
         let text_w = match row.ctl {
-            Ctl::Info(_) => w - 36.0 * k,
+            Ctl::Info(_) | Ctl::Day => w - 36.0 * k,
             _ => w - 290.0 * k,
         };
         let allowed = |n: usize| CONFIG.lock().unwrap().ks_allow.get(n).cloned().unwrap_or_default();
         let blocked = |n: usize| CONFIG.lock().unwrap().ks_block.get(n).cloned().unwrap_or_default();
         let desc = match row.ctl {
             Ctl::Info(i) => info_text(i),
-            Ctl::Chart => String::new(),
+            Ctl::Chart | Ctl::Day => String::new(),
+            Ctl::Button("Check now") if check::running() => "Checking... a few seconds".into(),
+            Ctl::Button("Check now") => "Tests each step for you".into(),
             Ctl::Toggle(7) => killswitch::status_text().to_string(),
             Ctl::App(n) => allowed(n),
             Ctl::Blocked(n) => blocked(n),
@@ -407,6 +444,7 @@ unsafe fn draw(g: &Gfx) {
                 let top = r.iter().map(|e| e.down.max(e.up)).fold(0.0, f64::max);
                 format!("Last {} tests  \u{00B7}  top {} Mbps", r.len(), speedtest::mbps(top))
             }
+            Ctl::Day => day::title(),
             Ctl::App(n) => apps::display_name(&allowed(n)),
             Ctl::Blocked(n) => apps::display_name(&blocked(n)),
             _ => row.title.to_string(),
@@ -433,6 +471,7 @@ fn info_title(i: usize) -> String {
         15 if apps::exact() => return "Apps now  \u{00B7}  speed, and total since the widget started".into(),
         15 => return "Apps online now (open connections)".into(),
         17 => return leak::summary().0,
+        20..=24 => return check::card(i - 20).0,
         _ => {}
     }
     let results = speedtest::RESULTS.lock().unwrap();
@@ -448,6 +487,7 @@ fn info_text(i: usize) -> String {
         10 => return outage::summary().1,
         15 => return apps::summary(),
         17 => return leak::summary().1,
+        20..=24 => return check::card(i - 20).1,
         18 => return killswitch::status_text().into(),
         16 => return "On: running as administrator until the widget restarts".into(),
         11..=14 => return outage_at(i - 11).map(|e| e.detail).unwrap_or_default(),
@@ -558,6 +598,7 @@ unsafe fn draw_control(g: &Gfx, j: usize, ctl: Ctl) {
             }
         }
         Ctl::Chart => draw_chart(g, j),
+        Ctl::Day => draw_day(g, j),
         Ctl::Button(label) => {
             let (x, y, w, h) = button_rect(j);
             let (x, y, w, h) = (x * k, y * k, w * k, h * k);
@@ -610,6 +651,25 @@ unsafe fn draw_chart(g: &Gfx, j: usize) {
             let left = sx - bar - 0.5 * k + n as f32 * (bar + 1.0 * k);
             g.fill_round(left, base - hgt, bar, hgt, (bar / 3.0).min(2.0 * k), argb(color, 1.0));
         }
+    }
+}
+
+/// The last 24 hours along the bottom of card j: a bar per quarter hour, green, amber
+/// (slow) or red (mostly lost), higher for a longer ping.
+unsafe fn draw_day(g: &Gfx, j: usize) {
+    let k = scale();
+    let (x, y, w, h) = card_rect(j);
+    let (bx, bw) = ((x + 18.0) * k, (w - 36.0) * k);
+    let (base, bh) = ((y + h - 8.0) * k, 24.0 * k);
+    let warn = CONFIG.lock().unwrap().warn_ms as i32;
+    let parts = day::parts(96);
+    let top = parts.iter().filter_map(|p| p.avg()).max().unwrap_or(0).max(warn) as f32;
+    g.line(bx, base, bx + bw, base, argb(0xFFFFFF, 0.10), k);
+    let slot = bw / parts.len() as f32;
+    for (i, p) in parts.iter().enumerate().filter(|(_, p)| !p.empty()) {
+        let ms = p.avg().unwrap_or(0);
+        let (hgt, color) = if p.loss() > 50 { (bh, BAD) } else { ((ms as f32 / top * bh).max(k), if ms > warn { SLOW } else { GOOD }) };
+        g.fill_round(bx + i as f32 * slot, base - hgt, slot * 0.7, hgt, k, argb(color, 1.0));
     }
 }
 
@@ -808,6 +868,15 @@ fn press(label: &str) {
         unsafe { add_rule(true) };
         return;
     }
+    if label == "Check now" {
+        check::start();
+        unsafe { refresh() };
+        return;
+    }
+    if label == "Save file" {
+        unsafe { report::save() };
+        return;
+    }
     if label == "Open leak log" {
         leak::open_log();
         return;
@@ -873,6 +942,7 @@ unsafe fn apply(hwnd: HWND) {
     }
     cfg.vpn_match = edit_text(edits[1]);
     cfg.router = edit_text(edits[2]);
+    cfg.more_hosts = [edit_text(edits[4]), edit_text(edits[5])];
     let dns_name = edit_text(edits[3]);
     if dns_name.is_empty() {
         SetWindowTextW(edits[3], wide(&cfg.dns_name).as_ptr()); // never leave it blank
@@ -902,8 +972,11 @@ unsafe fn apply(hwnd: HWND) {
     cfg.accent = choice[1];
     cfg.theme = choice[2];
     cfg.open_click = choice[3] == 1;
-    cfg.screen = choice[4];
+    cfg.screen = screen_picked(choice[4]);
+    let screen = cfg.screen;
     apply_config(cfg);
+    let place = screen_choice(screen); // the list may have got shorter
+    ST.with(|s| s.borrow_mut().choice[4] = place);
     InvalidateRect(hwnd, null(), 0);
 }
 
@@ -1146,7 +1219,7 @@ pub unsafe fn open() {
         s.drag = None;
         s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min), snap(3, cfg.see_through)];
         s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch, cfg.tooltips, cfg.alert_weak, cfg.alert_router, cfg.alert_daily, cfg.ks_keep, signin::on()];
-        s.choice = [cfg.position, cfg.accent, cfg.theme, cfg.open_click as u32, cfg.screen];
+        s.choice = [cfg.position, cfg.accent, cfg.theme, cfg.open_click as u32, screen_choice(cfg.screen)];
     });
 
     let k = scale();
@@ -1177,8 +1250,8 @@ pub unsafe fn open() {
     SendMessageW(hwnd, WM_SETICON, 0, icon as LPARAM);
     SendMessageW(hwnd, WM_SETICON, 1, icon as LPARAM);
 
-    let texts = [cfg.host.clone(), cfg.vpn_match.clone(), cfg.router.clone(), cfg.dns_name.clone()];
-    let mut edits = [null_mut(); 4];
+    let texts = [cfg.host.clone(), cfg.vpn_match.clone(), cfg.router.clone(), cfg.dns_name.clone(), cfg.more_hosts[0].clone(), cfg.more_hosts[1].clone()];
+    let mut edits = [null_mut(); 6];
     for (i, text) in texts.iter().enumerate() {
         edits[i] = CreateWindowExW(
             0,
