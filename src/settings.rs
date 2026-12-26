@@ -81,6 +81,7 @@ const ROWS: &[Row] = &[
     Row { page: 0, title: "Slow above", desc: "Slower pings turn the dot amber", ctl: Ctl::Slider(1) },
     Row { page: 0, title: "Graph shows", desc: "How far back the graph goes", ctl: Ctl::Slider(2) },
     Row { page: 1, title: "Position", desc: "Where the bar sits on the screen", ctl: Ctl::Choice(0) },
+    Row { page: 1, title: "Screen", desc: "For more than one monitor", ctl: Ctl::Choice(4) },
     Row { page: 1, title: "Open the island", desc: "Point at the bar, or click it", ctl: Ctl::Choice(3) },
     Row { page: 1, title: "Tooltips", desc: "Describe items you point at", ctl: Ctl::Toggle(8) },
     Row { page: 1, title: "Upload and download", desc: "Show the speeds in the bar", ctl: Ctl::Toggle(0) },
@@ -150,10 +151,13 @@ fn choice_options(i: usize) -> Vec<&'static str> {
         0 => POSITIONS.iter().map(|p| p.0).collect(),
         1 => ACCENTS.iter().map(|a| a.0).collect(),
         3 => vec!["On hover", "On click"],
+        4 => SCREENS[..=crate::screens().len().clamp(1, SCREENS.len() - 1)].to_vec(),
         _ => THEMES.to_vec(),
     }
 }
-const CHOICES: usize = 4;
+const CHOICES: usize = 5;
+/// Screen choices: the main one, then each screen from the left (as many as there are).
+const SCREENS: [&str; 7] = ["Main screen", "Screen 1", "Screen 2", "Screen 3", "Screen 4", "Screen 5", "Screen 6"];
 
 // ---- State (UI thread only) ----
 struct State {
@@ -754,6 +758,7 @@ unsafe fn apply(hwnd: HWND) {
     cfg.accent = choice[1];
     cfg.theme = choice[2];
     cfg.open_click = choice[3] == 1;
+    cfg.screen = choice[4];
     apply_config(cfg);
     InvalidateRect(hwnd, null(), 0);
 }
@@ -983,7 +988,7 @@ pub unsafe fn open() {
         s.drag = None;
         s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min), snap(3, cfg.see_through)];
         s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch, cfg.tooltips];
-        s.choice = [cfg.position, cfg.accent, cfg.theme, cfg.open_click as u32];
+        s.choice = [cfg.position, cfg.accent, cfg.theme, cfg.open_click as u32, cfg.screen];
     });
 
     let k = scale();

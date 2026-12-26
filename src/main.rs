@@ -161,6 +161,7 @@ struct Config {
     alert_dns: bool,     // notify when DNS stops / starts working
     graph_view: u32,     // island graph: 0 = ping + traffic, 1 = ping, 2 = traffic, 3 = apps (click the graph to switch)
     position: u32,       // where the bar sits: see POSITIONS
+    screen: u32,         // which screen: 0 = the main one, n = screen n from the left (see work_area)
     accent: u32,         // index into ACCENTS
     see_through: u32,    // % the glass lets the desktop show through
     theme: u32,          // index into THEMES
@@ -172,7 +173,7 @@ struct Config {
 }
 
 static CONFIG: Mutex<Config> =
-    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, graph_view: 0, position: 0, accent: 0, see_through: 8, theme: 0, speed_single: false, kill_switch: false, tooltips: true, open_click: false, ks_allow: Vec::new() });
+    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, graph_view: 0, position: 0, screen: 0, accent: 0, see_through: 8, theme: 0, speed_single: false, kill_switch: false, tooltips: true, open_click: false, ks_allow: Vec::new() });
 static TRAFFIC: Mutex<VecDeque<(Instant, u64, u64)>> = Mutex::new(VecDeque::new()); // (when, up B/s, down B/s), every second
 static DNS_DOWN: AtomicBool = AtomicBool::new(false); // lookups failing while the ping works
 static PING_THREAD: OnceLock<std::thread::Thread> = OnceLock::new(); // woken early when settings change
@@ -458,6 +459,7 @@ fn load_config() {
                 "alert_dns" => cfg.alert_dns = v == "1",
                 "graph_view" => cfg.graph_view = v.parse().unwrap_or(0).min(3),
                 "position" => cfg.position = v.parse().unwrap_or(0).min(POSITIONS.len() as u32 - 1),
+                "screen" => cfg.screen = v.parse().unwrap_or(0),
                 "accent" => cfg.accent = v.parse().unwrap_or(0).min(ACCENTS.len() as u32 - 1),
                 "see_through" => cfg.see_through = v.parse().unwrap_or(8).min(SEE_THROUGH_MAX),
                 "theme" => cfg.theme = v.parse().unwrap_or(0).min(THEMES.len() as u32 - 1),
@@ -495,10 +497,10 @@ fn apply_config(cfg: Config) {
 
 fn save_config(cfg: &Config) {
     let text = format!(
-        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\ngraph_view={}\nposition={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nkill_switch={}\ntooltips={}\nopen_click={}\nks_allow={}\n",
+        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\ngraph_view={}\nposition={}\nscreen={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nkill_switch={}\ntooltips={}\nopen_click={}\nks_allow={}\n",
         cfg.host, cfg.interval_s, cfg.warn_ms, cfg.vpn_match, cfg.graph_min, cfg.bar_traffic as u8,
         cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_windows as u8, cfg.router,
-        cfg.dns_name, cfg.alert_dns as u8, cfg.graph_view, cfg.position, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.kill_switch as u8, cfg.tooltips as u8, cfg.open_click as u8, cfg.ks_allow.join("|")
+        cfg.dns_name, cfg.alert_dns as u8, cfg.graph_view, cfg.position, cfg.screen, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.kill_switch as u8, cfg.tooltips as u8, cfg.open_click as u8, cfg.ks_allow.join("|")
     );
     let _ = std::fs::write(config_path(), text);
 }
@@ -2005,6 +2007,35 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     draw_gauge_icon(g, icon[0] + icon[2] / 2.0, foot_y + 10.0 * k, argb(if hot { TEXT } else { MUTED }, a));
 }
 
+/// The work areas (screen minus taskbar) of all screens, left to right.
+pub fn screens() -> Vec<RECT> {
+    unsafe extern "system" fn each(mon: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let mut info: MONITORINFO = unsafe { zeroed() };
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if unsafe { GetMonitorInfoW(mon, &mut info) } != 0 {
+            unsafe { (*(data as *mut Vec<RECT>)).push(info.rcWork) };
+        }
+        1
+    }
+    let mut list: Vec<RECT> = Vec::new();
+    unsafe { EnumDisplayMonitors(null_mut(), null(), Some(each), &mut list as *mut Vec<RECT> as LPARAM) };
+    list.sort_by_key(|r| (r.left, r.top));
+    list
+}
+
+/// Where the bar goes: the main screen's work area (0), or screen n from the left.
+/// A screen that isn't there any more (unplugged) falls back to the main one.
+fn work_area(screen: u32) -> RECT {
+    if screen > 0 {
+        if let Some(r) = screens().get(screen as usize - 1) {
+            return *r;
+        }
+    }
+    let mut wa: RECT = unsafe { zeroed() };
+    unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as *mut c_void, 0) };
+    wa
+}
+
 /// Draws the widget into a per-pixel-alpha bitmap and puts it on screen,
 /// anchored to the bottom-right corner above the clock.
 unsafe fn render(hwnd: HWND) {
@@ -2019,8 +2050,7 @@ unsafe fn render(hwnd: HWND) {
     let h = lerp(PILL_H, open_h, e) * k;
     let (wi, hi) = (w.ceil() as i32, h.ceil() as i32);
 
-    let mut wa: RECT = zeroed();
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as *mut c_void, 0);
+    let wa = work_area(CONFIG.lock().unwrap().screen);
     let m = (MARGIN * k) as i32;
     let (_, side, top) = POSITIONS[(CONFIG.lock().unwrap().position as usize).min(POSITIONS.len() - 1)];
     let x = match side {
