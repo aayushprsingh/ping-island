@@ -15,8 +15,20 @@ use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR, SOCKA
 
 const CHECK_MS: u64 = 2000;
 const KEEP: usize = 50; // apps + addresses kept in the list
-/// Programs that may go around the tunnel: the VPN apps themselves.
-pub const VPN_APPS: &[&str] = &["windscribe"];
+/// Programs that may go around the tunnel: VPN apps that VPN_WORDS doesn't already
+/// catch (anything with "vpn" in its path is). Only a head start: the kill switch also
+/// learns the program and server of whatever VPN is in use (killswitch::learn).
+const VPN_APPS: &[&str] = &[
+    "windscribe", "cyberghost", "private internet access", "tunnelbear", "hotspot shield", "hotspotshield", "hide.me",
+    "cloudflare warp", "psiphon", "lantern", "amnezia", "hiddify", "nekoray", "nekobox", "v2ray", "xray.exe", "sing-box",
+    "clash verge", "clash-verge", "clash for windows", "mihomo", "shadowsocks", "softether", "hamachi", "netbird", "twingate",
+    "cisco secure client",
+];
+/// Whether a program (its path) is a VPN app.
+pub fn is_vpn_app(path: &str) -> bool {
+    let low = path.to_lowercase();
+    VPN_APPS.iter().chain(VPN_WORDS).any(|w| low.contains(w))
+}
 
 #[derive(Clone)]
 pub struct Leak {
@@ -59,8 +71,7 @@ pub fn leak_loop() {
                 continue; // the VPN server itself: the tunnel runs over this connection
             }
             let path = unsafe { apps::exe_path(c.pid) }.unwrap_or_default();
-            let lower = path.to_lowercase();
-            if VPN_APPS.iter().chain(VPN_WORDS).any(|w| lower.contains(w)) {
+            if is_vpn_app(&path) {
                 continue; // the VPN app reaching its server
             }
             let app = if path.is_empty() { "Windows services".to_string() } else { apps::display_name(&path) };
@@ -168,7 +179,7 @@ unsafe fn sock_ip(sa: *const SOCKADDR) -> Option<IpAddr> {
 }
 
 /// (local address, remote address) of a connection.
-fn ends(c: &apps::Conn) -> (IpAddr, IpAddr) {
+pub fn ends(c: &apps::Conn) -> (IpAddr, IpAddr) {
     let bytes16 = |w: &[u32]| -> [u8; 16] {
         let mut b = [0u8; 16];
         for (i, x) in w.iter().enumerate() {

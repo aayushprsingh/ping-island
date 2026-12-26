@@ -6,7 +6,9 @@
 // up that changes nothing (everything goes through it anyway); the moment it drops,
 // traffic has nowhere to go, so nothing leaks, not even for a moment.
 //
-// Let through: the VPN adapter; the VPN app and its server (so it can reconnect);
+// It works with any VPN that has a network adapter. Let through: that adapter; the VPN
+// app and its server, so it can reconnect (known by name, or learned while it was
+// connected: see learn());
 // the programs the user allowed in settings (they may go online without the VPN);
 // the local network (router, printer, DNS on the router); this PC itself.
 //
@@ -40,8 +42,8 @@ const SUBLAYER_KEPT: GUID = GUID::from_u128(0x7c1f5a2e_3b6d_4e8f_9a10_5d2c8e4b7f
 const ALREADY_EXISTS: u32 = 0x80320009;
 const LAYERS_V4: [GUID; 2] = [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4];
 const LAYERS_V6: [GUID; 2] = [FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6];
-/// Where VPN apps live, looked in even before one is seen running.
-const VPN_DIRS: &[&str] = &["C:\\Program Files\\Windscribe"];
+const SERVERS_MAX: usize = 16; // VPN servers remembered, the latest used first
+const LEARN_EVERY: u32 = 10; // checks between looks at the connected VPN
 /// Local network and special addresses: always let through.
 const NEARBY_V4: &[(u32, u32)] = &[
     (0x0A000000, 8),  // 10.0.0.0/8
@@ -342,7 +344,9 @@ unsafe fn enforce(engine: &mut Option<Engine>, plan: &Plan) -> bool {
 pub fn killswitch_loop() {
     let mut engine: Option<Engine> = None;
     let mut plan = Plan::default();
-    let mut app_dirs: HashSet<String> = VPN_DIRS.iter().map(|d| d.to_lowercase()).collect();
+    let mut programs: HashSet<String> = HashSet::new();
+    let mut known = Known::load();
+    let mut round = 0u32;
     let mut last_vpn = None;
     let mut check_kept = true; // look once for filters an earlier copy left, note or no note
     loop {
@@ -356,6 +360,11 @@ pub fn killswitch_loop() {
             last_vpn = vpn;
             PAUSED.store(false, Relaxed); // the VPN is back: the pause is over
         }
+        // Get to know the VPN while it's up, whether or not the kill switch is on yet.
+        if vpn.is_some() && (!was_up || round % LEARN_EVERY == 0) {
+            learn(&mut known);
+        }
+        round = round.wrapping_add(1);
         if !apps::exact() {
             *STATE.lock().unwrap() = match (kept(), want) {
                 (true, _) => State::Kept,
@@ -376,7 +385,12 @@ pub fn killswitch_loop() {
             if limit {
                 next.vpn = vpn.or(last_vpn);
                 next.servers = vpn_servers();
-                next.apps = vpn_programs(&mut app_dirs);
+                next.servers.extend(&known.servers);
+                next.servers.extend(phonebook_servers());
+                next.servers.sort();
+                next.servers.dedup();
+                next.apps = vpn_programs(&mut programs);
+                next.apps.extend(known.apps.iter().cloned());
                 next.apps.extend(allowed);
                 next.apps.sort();
                 next.apps.dedup();
@@ -591,32 +605,120 @@ fn vpn_servers() -> Vec<IpAddr> {
     list
 }
 
-/// The VPN app's programs: every .exe in the folders of running VPN programs (and
-/// the usual install folders). A folder seen once stays in for this run, so the app
-/// can still reconnect after it restarts. Sorted, so a plan compares equal.
-fn vpn_programs(dirs: &mut HashSet<String>) -> Vec<String> {
-    for path in running_programs() {
-        let lower = path.to_lowercase();
-        if leak::VPN_APPS.iter().chain(VPN_WORDS).any(|w| lower.contains(w)) {
-            if let Some(dir) = std::path::Path::new(&lower).parent() {
-                dirs.insert(dir.to_string_lossy().into_owned());
-            }
-        }
-    }
-    let mut list = Vec::new();
-    for dir in dirs.iter() {
+/// The VPN app's programs, by name: the running ones, and for one under Program Files
+/// everything next to it (its helpers and service). Seen once, it stays in for this run,
+/// so the app can still reconnect after it restarts. Sorted, so a plan compares equal.
+fn vpn_programs(seen: &mut HashSet<String>) -> Vec<String> {
+    seen.extend(running_programs().into_iter().filter(|p| leak::is_vpn_app(p)));
+    let mut list: Vec<String> = seen.iter().cloned().collect();
+    let dirs: HashSet<&std::path::Path> = seen.iter().filter(|p| own_folder(p)).filter_map(|p| std::path::Path::new(p).parent()).collect();
+    for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else { continue };
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) {
-                list.push(p.to_string_lossy().into_owned());
-            }
-        }
+        list.extend(
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")))
+                .map(|p| p.to_string_lossy().into_owned()),
+        );
     }
     list.sort();
+    list.dedup();
     list
 }
 
+/// In an app's own folder under Program Files. Anywhere else (Downloads, say) the
+/// programs next to it may have nothing to do with the VPN.
+fn own_folder(path: &str) -> bool {
+    let low = path.to_lowercase();
+    ["\\program files\\", "\\program files (x86)\\"].iter().any(|d| low.split_once(d).is_some_and(|(_, rest)| rest.contains('\\')))
+}
+
+// ---- Getting to know the VPN ----
+/// The servers and programs of the VPNs used so far, so that any VPN can reconnect
+/// through the block, whatever it's called. Kept in pingwidget-known-vpn.txt.
+#[derive(Default)]
+struct Known {
+    servers: Vec<IpAddr>, // latest first
+    apps: Vec<String>,
+}
+
+impl Known {
+    fn path() -> std::path::PathBuf {
+        config_path().with_file_name("pingwidget-known-vpn.txt")
+    }
+    fn load() -> Known {
+        Known::parse(&std::fs::read_to_string(Known::path()).unwrap_or_default())
+    }
+    fn parse(text: &str) -> Known {
+        let mut k = Known::default();
+        for (what, v) in text.lines().filter_map(|l| l.split_once('=')) {
+            match what {
+                "server" => k.servers.extend(v.parse::<IpAddr>().ok()),
+                "app" => k.apps.push(v.into()),
+                _ => {}
+            }
+        }
+        k
+    }
+    fn text(&self) -> String {
+        let servers = self.servers.iter().map(|s| format!("server={s}\n"));
+        servers.chain(self.apps.iter().map(|a| format!("app={a}\n"))).collect()
+    }
+    /// Adds what's in use now; true if any of it is new.
+    fn add(&mut self, servers: Vec<IpAddr>, apps: Vec<String>) -> bool {
+        let mut new = false;
+        for s in servers {
+            let was = self.servers.iter().position(|k| *k == s);
+            new |= was.is_none();
+            if let Some(i) = was {
+                self.servers.remove(i);
+            }
+            self.servers.insert(0, s);
+        }
+        self.servers.truncate(SERVERS_MAX);
+        for a in apps {
+            if !self.apps.iter().any(|k| k.eq_ignore_ascii_case(&a)) {
+                self.apps.push(a);
+                new = true;
+            }
+        }
+        new
+    }
+}
+
+/// The VPN is up: note its servers (addresses with a route of their own) and the
+/// programs connected to them. Windows' own programs are left out: they serve the
+/// built-in VPN but everything else too, and that VPN gets by with its server alone.
+fn learn(known: &mut Known) {
+    let servers = vpn_servers();
+    if servers.is_empty() {
+        return;
+    }
+    let mut pids: Vec<u32> = apps::connections().iter().filter(|c| servers.contains(&leak::ends(c).1)).map(|c| c.pid).collect();
+    pids.sort();
+    pids.dedup();
+    let me = std::process::id();
+    let found = pids.into_iter().filter(|&p| p != me).filter_map(|p| unsafe { apps::exe_path(p) });
+    let found = found.filter(|p| !p.to_lowercase().contains("\\windows\\")).collect();
+    if known.add(servers, found) {
+        let _ = std::fs::write(Known::path(), known.text());
+    }
+}
+
+/// Servers of the VPNs set up in Windows itself, where they're given as an address.
+/// (One given by name is learned the first time it connects.)
+fn phonebook_servers() -> Vec<IpAddr> {
+    ["APPDATA", "ProgramData"]
+        .iter()
+        .filter_map(|v| std::env::var_os(v))
+        .filter_map(|d| std::fs::read(std::path::Path::new(&d).join("Microsoft\\Network\\Connections\\Pbk\\rasphone.pbk")).ok())
+        .flat_map(|b| phonebook(&String::from_utf8_lossy(&b)))
+        .collect()
+}
+fn phonebook(text: &str) -> Vec<IpAddr> {
+    text.lines().filter_map(|l| l.trim().strip_prefix("PhoneNumber=")?.trim().parse().ok()).collect()
+}
 /// The files of all running programs Windows lets us see.
 fn running_programs() -> Vec<String> {
     use windows_sys::Win32::System::ProcessStatus::EnumProcesses;
@@ -639,5 +741,47 @@ pub fn status_text() -> &'static str {
         State::Active => "On: only the VPN goes online",
         State::Paused => "Paused until VPN is back",
         State::Kept => "On since before it closed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vpn_apps_by_name() {
+        for p in ["C:\\Program Files\\NordVPN\\NordVPN.exe", "C:\\Program Files\\Mullvad\\x.exe", "D:\\CyberGhost 8\\Dashboard.exe", "C:\\Program Files\\WireGuard\\wireguard.exe"] {
+            assert!(leak::is_vpn_app(p), "{p}");
+        }
+        for p in ["C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "C:\\Games\\Clash Royale\\game.exe", "C:\\Windows\\System32\\svchost.exe"] {
+            assert!(!leak::is_vpn_app(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn neighbours_only_in_an_apps_own_folder() {
+        assert!(own_folder("C:\\Program Files\\Windscribe\\Windscribe.exe"));
+        assert!(!own_folder("C:\\Program Files\\vpn.exe"));
+        assert!(!own_folder("C:\\Users\\me\\Downloads\\vpn-portable.exe"));
+    }
+
+    #[test]
+    fn learned_vpns() {
+        let ip = |n: u8| IpAddr::from([203, 0, 113, n]);
+        let mut k = Known::default();
+        assert!(k.add(vec![ip(1)], vec!["C:\\X\\tunnel.exe".into()]));
+        assert!(!k.add(vec![ip(1)], vec!["c:\\x\\Tunnel.exe".into()]));
+        for n in 2..40 {
+            k.add(vec![ip(n)], vec![]);
+        }
+        assert_eq!((k.servers.len(), k.servers[0]), (SERVERS_MAX, ip(39)));
+        let back = Known::parse(&k.text());
+        assert_eq!((back.servers, back.apps), (k.servers, k.apps));
+    }
+
+    #[test]
+    fn windows_phonebook() {
+        let t = "[Work]\r\nPhoneNumber=203.0.113.7\r\nAreaCode=\r\n[Home]\r\nPhoneNumber=vpn.example.com\r\n";
+        assert_eq!(phonebook(t), vec![IpAddr::from([203, 0, 113, 7])]);
     }
 }

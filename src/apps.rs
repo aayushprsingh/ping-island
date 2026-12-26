@@ -262,7 +262,7 @@ pub fn online() -> Vec<(String, String)> {
         .into_iter()
         .filter(|p| {
             let low = p.to_lowercase();
-            !low.contains("\\windows\\system32\\") && !leak::VPN_APPS.iter().any(|w| low.contains(w))
+            !low.contains("\\windows\\system32\\") && !leak::is_vpn_app(p)
         })
         .map(|p| (display_name(&p), p))
         .collect();

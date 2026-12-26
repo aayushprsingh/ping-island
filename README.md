@@ -24,7 +24,7 @@ It is written in Rust with plain Win32 calls. It is one small exe with no instal
 - A report as a .csv file, for example for your internet provider
 
 **VPN**
-- Kill switch: blocks internet access when the VPN is off, with a list of allowed apps
+- Kill switch: blocks internet access when the VPN is off, with a list of allowed apps. Works with any VPN that adds a network adapter to Windows (nearly all do; browser extensions and proxies don't)
 - A list of apps that are always blocked
 - A watch for apps that go around the VPN
 
@@ -34,7 +34,7 @@ Run `pingwidget.exe`. Point at the bar to open the panel, and double-click to ke
 
 Some parts need administrator rights: the kill switch, blocked apps and exact usage per app. The widget asks Windows for them when you turn those on.
 
-The kill switch is off by default. Try it at a moment when losing your connection doesn't matter.
+The kill switch is off by default. Try it at a moment when losing your connection doesn't matter. Connect your VPN once before you turn it on: the widget then learns its program and server, and lets those through so the VPN can reconnect. If your VPN still can't reconnect, add its app under App access.
 
 ## Building
 
