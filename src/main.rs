@@ -1,4 +1,4 @@
-// Ping widget: a small glass pill above the taskbar clock that shows the ping
+// Ping Island: a small glass pill above the taskbar clock that shows the ping
 // to a server (green = good, amber = slow, red = offline) and whether a VPN is
 // connected. Point at it and it opens into a bigger "island" with details.
 // Settings live in the tray icon (the taskbar's hidden icons).
@@ -183,6 +183,8 @@ struct Config {
     speed_quick: bool,   // shorter speed test (Quick) instead of Full
     kill_switch: bool,   // only the VPN may reach the internet (needs administrator)
     tooltips: bool,      // describe island items when the pointer rests on them
+    set_w: u32,          // size of the settings window inside its frame (logical pixels)
+    set_h: u32,
     open_click: bool,    // the bar opens the island when clicked, not when hovered
     ks_allow: Vec<String>, // programs the kill switch lets online without the VPN
     ks_block: Vec<String>, // programs that never get online, VPN or not
@@ -191,7 +193,7 @@ struct Config {
 }
 
 static CONFIG: Mutex<Config> =
-    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, alert_weak: true, alert_router: true, alert_daily: true, alert_weekly: true, auto_check: true, graph_view: 0, position: 0, screen: 0, more_hosts: [String::new(), String::new()], accent: 0, see_through: 8, theme: 0, speed_single: false, speed_quick: false, kill_switch: false, tooltips: true, open_click: false, ks_allow: Vec::new(), ks_block: Vec::new(), ks_keep: false, admin_start: String::new() });
+    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, alert_weak: true, alert_router: true, alert_daily: true, alert_weekly: true, auto_check: true, graph_view: 0, position: 0, screen: 0, more_hosts: [String::new(), String::new()], accent: 0, see_through: 8, theme: 0, speed_single: false, speed_quick: false, kill_switch: false, tooltips: true, set_w: settings::WIN_W as u32, set_h: settings::WIN_H as u32, open_click: false, ks_allow: Vec::new(), ks_block: Vec::new(), ks_keep: false, admin_start: String::new() });
 static TRAFFIC: Mutex<VecDeque<(Instant, u64, u64)>> = Mutex::new(VecDeque::new()); // (when, up B/s, down B/s), every second
 static DNS_DOWN: AtomicBool = AtomicBool::new(false); // lookups failing while the ping works
 static PING_THREAD: OnceLock<std::thread::Thread> = OnceLock::new(); // woken early when settings change
@@ -411,7 +413,7 @@ fn path_list(v: &str) -> Vec<String> {
 
 // ---- Start with Windows: an entry in the user's Run key (no admin needed) ----
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const RUN_NAME: &str = "PingWidget";
+const RUN_NAME: &str = "PingIsland";
 
 /// The command in the Run key, if there is one.
 fn autostart_entry() -> Option<String> {
@@ -486,9 +488,9 @@ fn vpn_color() -> u32 {
     }
 }
 
-// ---- Config file (pingwidget.ini next to the exe) ----
+// ---- Config file (pingisland.ini next to the exe) ----
 fn config_path() -> std::path::PathBuf {
-    std::env::current_exe().unwrap_or_default().with_file_name("pingwidget.ini")
+    std::env::current_exe().unwrap_or_default().with_file_name("pingisland.ini")
 }
 
 fn load_config() {
@@ -531,6 +533,8 @@ fn load_config() {
                 "kill_switch" => cfg.kill_switch = v == "1",
                 "tooltips" => cfg.tooltips = v == "1",
                 "open_click" => cfg.open_click = v == "1",
+                "set_w" => cfg.set_w = v.parse().unwrap_or(settings::WIN_W as u32),
+                "set_h" => cfg.set_h = v.parse().unwrap_or(settings::WIN_H as u32),
                 "ks_allow" => cfg.ks_allow = path_list(v),
                 "ks_block" => cfg.ks_block = path_list(v),
                 "ks_keep" => cfg.ks_keep = v == "1",
@@ -564,10 +568,10 @@ fn apply_config(cfg: Config) {
 
 fn save_config(cfg: &Config) {
     let text = format!(
-        "host={}\nhost2={}\nhost3={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\nalert_weak={}\nalert_router={}\nalert_daily={}\nalert_weekly={}\nauto_check={}\ngraph_view={}\nposition={}\nscreen={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nspeed_quick={}\nkill_switch={}\ntooltips={}\nopen_click={}\nks_allow={}\nks_block={}\nks_keep={}\nadmin_start={}\n",
+        "host={}\nhost2={}\nhost3={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\nalert_weak={}\nalert_router={}\nalert_daily={}\nalert_weekly={}\nauto_check={}\ngraph_view={}\nposition={}\nscreen={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nspeed_quick={}\nkill_switch={}\ntooltips={}\nopen_click={}\nset_w={}\nset_h={}\nks_allow={}\nks_block={}\nks_keep={}\nadmin_start={}\n",
         cfg.host, cfg.more_hosts[0], cfg.more_hosts[1], cfg.interval_s, cfg.warn_ms, cfg.vpn_match, cfg.graph_min, cfg.bar_traffic as u8,
         cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_windows as u8, cfg.router,
-        cfg.dns_name, cfg.alert_dns as u8, cfg.alert_weak as u8, cfg.alert_router as u8, cfg.alert_daily as u8, cfg.alert_weekly as u8, cfg.auto_check as u8, cfg.graph_view, cfg.position, cfg.screen, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.speed_quick as u8, cfg.kill_switch as u8, cfg.tooltips as u8, cfg.open_click as u8, cfg.ks_allow.join("|"), cfg.ks_block.join("|"), cfg.ks_keep as u8, cfg.admin_start
+        cfg.dns_name, cfg.alert_dns as u8, cfg.alert_weak as u8, cfg.alert_router as u8, cfg.alert_daily as u8, cfg.alert_weekly as u8, cfg.auto_check as u8, cfg.graph_view, cfg.position, cfg.screen, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.speed_quick as u8, cfg.kill_switch as u8, cfg.tooltips as u8, cfg.open_click as u8, cfg.set_w, cfg.set_h, cfg.ks_allow.join("|"), cfg.ks_block.join("|"), cfg.ks_keep as u8, cfg.admin_start
     );
     let _ = std::fs::write(config_path(), text);
 }
@@ -585,7 +589,7 @@ fn resolve(host: &str) -> Option<Ipv4Addr> {
 
 fn ping_once(icmp: HANDLE, host: &str, timeout_ms: u32) -> i32 {
     let Some(ip) = resolve(host) else { return -1 };
-    let data = *b"pingwidget-probe";
+    let data = *b"pingisland-probe";
     let mut reply = [0u64; 32]; // 256 bytes, enough for one reply + data
     unsafe {
         let n = IcmpSendEcho(
@@ -684,7 +688,7 @@ fn detect_vpn(matcher: &str) -> Option<Vpn> {
 // ---- VPN location (HTTPS lookup of the public IP, own thread) ----
 fn http_get(host: &str, path: &str) -> Option<String> {
     unsafe {
-        let session = WinHttpOpen(wide("PingWidget").as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0);
+        let session = WinHttpOpen(wide("PingIsland").as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0);
         if session.is_null() {
             return None;
         }
@@ -1914,7 +1918,7 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     tip(ks, match killswitch::state() {
         killswitch::State::Active | killswitch::State::Kept if killswitch::blocking() => "Kill switch is blocking: no VPN, no internet",
         killswitch::State::Active => "Kill switch on: only the VPN goes online",
-        killswitch::State::Kept => "Kill switch still on from before the widget closed",
+        killswitch::State::Kept => "Kill switch still on from before the app closed",
         killswitch::State::Paused => "Kill switch paused until the VPN is back",
         killswitch::State::NeedsAdmin => "Kill switch needs admin \u{00B7} click to restart",
         killswitch::State::Failed => "Kill switch: Windows refused the block",
@@ -2509,6 +2513,12 @@ unsafe fn watch(hwnd: HWND) {
 }
 
 // ---- Tray icon (lives in the taskbar's hidden icons) ----
+/// The app's own icon (assets/icon.ico, put into the exe by build.rs), for a window.
+unsafe fn app_icon(size: SYSTEM_METRICS_INDEX) -> HICON {
+    let sz = GetSystemMetrics(size);
+    LoadImageW(hinst(), 1 as *const u16, IMAGE_ICON, sz, sz, LR_SHARED) as HICON
+}
+
 unsafe fn make_icon(color: u32) -> HICON {
     let sz = GetSystemMetrics(SM_CXSMICON);
     let pad = sz / 8;
@@ -2595,7 +2605,7 @@ unsafe fn show_menu(hwnd: HWND) {
     let menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, ID_SETTINGS, wide("Settings...").as_ptr());
     let check = if WANT_VISIBLE.load(Relaxed) { MF_CHECKED } else { MF_UNCHECKED };
-    AppendMenuW(menu, MF_STRING | check, ID_TOGGLE, wide("Show widget").as_ptr());
+    AppendMenuW(menu, MF_STRING | check, ID_TOGGLE, wide("Show Ping Island").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_STRING, ID_EXIT, wide("Exit").as_ptr());
     let mut pt: POINT = zeroed();
@@ -2785,9 +2795,9 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             ID_EXIT => {
                 // The kill switch is set to outlive the widget: say so before it does.
-                let text = "The kill switch keeps blocking after the widget closes: without the VPN there is no internet.\n\nTo stop it, open Ping Widget again and turn the kill switch off, or restart the PC.\n\nExit now?";
+                let text = "The kill switch keeps blocking after the app closes: without the VPN there is no internet.\n\nTo stop it, open Ping Island again and turn the kill switch off, or restart the PC.\n\nExit now?";
                 if !killswitch::stays_on_exit()
-                    || MessageBoxW(hwnd, wide(text).as_ptr(), wide("Ping Widget").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
+                    || MessageBoxW(hwnd, wide(text).as_ptr(), wide("Ping Island").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
                 {
                     DestroyWindow(hwnd);
                 }
@@ -2844,7 +2854,7 @@ fn main() {
         // Only one copy at a time. Started by "Exact app usage" (as administrator):
         // the old copy is closing, so wait a few seconds for it to go.
         let restarted = std::env::args().any(|a| a == "--restarted");
-        let name = wide("Local\\PingWidgetSingleInstance");
+        let name = wide("Local\\PingIslandSingleInstance");
         let mut _mutex = CreateMutexW(null(), 1, name.as_ptr());
         let mut tries = 0;
         while GetLastError() == ERROR_ALREADY_EXISTS {
@@ -2858,7 +2868,7 @@ fn main() {
         }
         // An internal error closes the widget (panic = abort): note what and where first.
         std::panic::set_hook(Box::new(|info| {
-            let path = std::env::current_exe().unwrap_or_default().with_file_name("pingwidget-crash.txt");
+            let path = std::env::current_exe().unwrap_or_default().with_file_name("pingisland-crash.txt");
             let admin = if apps::exact() { "admin" } else { "normal" };
             let line = format!("{} ({admin}): {info}\n", outage::stamp(outage::now()));
             use std::io::Write as _;
@@ -2878,13 +2888,13 @@ fn main() {
 
         TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Relaxed);
 
-        register_class("PingWidget", Some(widget_proc), CS_DBLCLKS, null_mut());
-        register_class("PingWidgetSettings", Some(settings::proc_), 0, null_mut());
+        register_class("PingIsland", Some(widget_proc), CS_DBLCLKS, null_mut());
+        register_class("PingIslandSettings", Some(settings::proc_), 0, null_mut());
 
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            wide("PingWidget").as_ptr(),
-            wide("Ping widget").as_ptr(),
+            wide("PingIsland").as_ptr(),
+            wide("Ping Island").as_ptr(),
             WS_POPUP,
             0,
             0,

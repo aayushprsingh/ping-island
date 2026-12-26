@@ -1,5 +1,5 @@
 // Start as administrator at sign-in, without Windows asking each time: a task in
-// Windows' Task Scheduler ("Ping Widget") instead of the usual Run entry. The kill
+// Windows' Task Scheduler ("Ping Island") instead of the usual Run entry. The kill
 // switch, blocked apps and exact app usage all need administrator.
 //
 // Making or removing the task needs administrator itself. A normal copy starts this
@@ -11,7 +11,7 @@ use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 
-const TASK: &str = "Ping Widget";
+const TASK: &str = "Ping Island";
 const WAIT_MS: u32 = 20_000; // for the helper to finish (the prompt itself isn't counted)
 
 fn this_exe() -> String {
@@ -60,7 +60,7 @@ fn change_task(on: bool) -> bool {
         return schtasks(&format!("/Delete /F /TN \"{TASK}\""));
     }
     // From a file: only the full form can say "no time limit" and "on battery too".
-    let file = std::env::temp_dir().join(format!("pingwidget-task-{}.xml", std::process::id()));
+    let file = std::env::temp_dir().join(format!("pingisland-task-{}.xml", std::process::id()));
     let bytes: Vec<u8> = std::iter::once(0xFEFFu16).chain(task_xml().encode_utf16()).flat_map(u16::to_le_bytes).collect();
     if std::fs::write(&file, bytes).is_err() {
         return false;
@@ -78,7 +78,7 @@ fn task_xml() -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>Starts Ping Widget as administrator at sign-in (for its kill switch).</Description></RegistrationInfo>
+  <RegistrationInfo><Description>Starts Ping Island as administrator at sign-in (for its kill switch).</Description></RegistrationInfo>
   <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
   <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
   <Settings>

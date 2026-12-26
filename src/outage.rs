@@ -1,7 +1,7 @@
 // Outage history: each time the internet goes down, the VPN drops, website
 // names stop resolving (DNS) or the connection stays slow, with when it started,
 // when it ended and what the widget could tell about it. Kept in
-// pingwidget-outages.txt next to the exe, readable as it is (for a complaint to
+// pingisland-outages.txt next to the exe, readable as it is (for a complaint to
 // the internet provider, say); the settings Outages tab shows the latest.
 
 use super::*;
@@ -116,7 +116,7 @@ pub fn close_all() {
     let mut changed = false;
     for e in list.iter_mut().filter(|e| e.end.is_none()) {
         e.end = Some(t);
-        e.detail = format!("{} (until the widget closed)", e.detail);
+        e.detail = format!("{} (until the app closed)", e.detail);
         changed = true;
     }
     if changed {
@@ -185,7 +185,7 @@ pub fn summary() -> (String, String) {
 
 // ---- File ----
 fn path() -> std::path::PathBuf {
-    std::env::current_exe().unwrap_or_default().with_file_name("pingwidget-outages.txt")
+    std::env::current_exe().unwrap_or_default().with_file_name("pingisland-outages.txt")
 }
 
 /// Opens the full log (in Notepad, or whatever opens .txt files).
@@ -202,7 +202,7 @@ pub fn open_log() {
 // One line per event: the readable part first, then the same in numbers for the widget.
 // start  end  length  what  details  |  start_unix  end_unix  kind
 fn save(list: &[Event]) {
-    let mut text = String::from("Started\tEnded\tLength\tWhat\tDetails\t\t(for the widget)\n");
+    let mut text = String::from("Started\tEnded\tLength\tWhat\tDetails\t\t(for the app)\n");
     for e in list {
         let (end, len) = match e.end {
             Some(end) => (stamp(end), duration(end.saturating_sub(e.start))),
@@ -239,7 +239,7 @@ pub fn load() {
     let mut list = list;
     // Still open means the widget was stopped without closing (killed, crash, power cut).
     // The data-usage file is saved every minute, so its time is about when that was.
-    let last_alive = std::fs::metadata(std::env::current_exe().unwrap_or_default().with_file_name("pingwidget-usage.ini"))
+    let last_alive = std::fs::metadata(std::env::current_exe().unwrap_or_default().with_file_name("pingisland-usage.ini"))
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -247,7 +247,7 @@ pub fn load() {
     let mut changed = false;
     for e in list.iter_mut().filter(|e| e.end.is_none()) {
         e.end = Some(last_alive.unwrap_or(e.start).max(e.start));
-        e.detail = format!("{} (until the widget stopped, about)", e.detail);
+        e.detail = format!("{} (until the app stopped, about)", e.detail);
         changed = true;
     }
     if changed {

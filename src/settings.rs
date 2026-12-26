@@ -14,8 +14,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 // ---- Look (logical pixels, colours 0xRRGGBB) ----
-const WIN_W: f32 = 760.0;
-const WIN_H: f32 = 736.0; // room for eight cards
+pub const WIN_W: f32 = 760.0; // size to start with ...
+pub const WIN_H: f32 = 736.0; // ... (room for eight cards)
+const MIN_W: f32 = WIN_W; // and the smallest it can be made (narrower would cut the texts)
+const MIN_H: f32 = 420.0;
+const MAX_CONTENT_W: f32 = 1000.0; // cards get no wider than this
+const HEADER_H: f32 = 104.0; // the page title: cards scroll under it
+const CARD_STEP: f32 = 76.0; // from one card to the next
 const SIDEBAR_W: f32 = 232.0;
 const BG: u32 = 0x202020;
 const CARD: u32 = 0x2B2B2B;
@@ -228,7 +233,10 @@ fn screen_picked(choice: u32) -> u32 {
 struct State {
     page: usize,
     hover: Option<usize>, // hovered tab
-    drag: Option<usize>,  // slider being dragged
+    drag: Option<usize>,
+    grab: Option<f32>, // dragging the scroll bar: where on its thumb it was grabbed
+    view: (f32, f32),  // size of the window's inside (logical pixels)
+    scroll: f32,       // how far the cards are scrolled down  // slider being dragged
     value: [u32; 4],
     toggles: [bool; 16],
     edits: [HWND; 6],
@@ -237,7 +245,7 @@ struct State {
 
 thread_local! {
     static ST: RefCell<State> = const {
-        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2, 8], toggles: [false; 16], edits: [null_mut(); 6], choice: [0; CHOICES] })
+        RefCell::new(State { page: 0, hover: None, drag: None, grab: None, view: (WIN_W, WIN_H), scroll: 0.0, value: [2, 150, 2, 8], toggles: [false; 16], edits: [null_mut(); 6], choice: [0; CHOICES] })
     };
 }
 
@@ -312,16 +320,47 @@ pub unsafe fn retheme() {
 
 // ---- Layout (logical pixels; multiply by scale() to draw) ----
 fn nav_rect(i: usize) -> (f32, f32, f32, f32) {
-    (12.0, 96.0 + i as f32 * 42.0, SIDEBAR_W - 24.0, 38.0)
+    // Closer together when the window is too low for all of them.
+    let step = ((view().1 - 96.0 - 10.0) / PAGES.len() as f32).clamp(22.0, 42.0);
+    (12.0, 96.0 + i as f32 * step, SIDEBAR_W - 24.0, step - 4.0)
 }
 fn content_x() -> f32 {
     SIDEBAR_W + 20.0
 }
 fn content_w() -> f32 {
-    WIN_W - content_x() - 28.0
+    (view().0 - content_x() - 28.0).min(MAX_CONTENT_W)
 }
 fn card_rect(j: usize) -> (f32, f32, f32, f32) {
-    (content_x(), 112.0 + j as f32 * 76.0, content_w(), 68.0)
+    (content_x(), 112.0 + j as f32 * CARD_STEP - ST.with(|s| s.borrow().scroll), content_w(), 68.0)
+}
+fn view() -> (f32, f32) {
+    ST.with(|s| s.borrow().view)
+}
+/// How far the page can scroll (0 = everything fits).
+fn scroll_max() -> f32 {
+    let page = ST.with(|s| s.borrow().page);
+    (112.0 + page_rows(page).count() as f32 * CARD_STEP + 6.0 - view().1).max(0.0)
+}
+/// The scroll bar's thumb: x, y, width, height; None when everything fits.
+fn thumb() -> Option<(f32, f32, f32, f32)> {
+    let max = scroll_max();
+    let (w, h) = view();
+    let room = h - HEADER_H - 8.0;
+    if max <= 0.0 || room <= 0.0 {
+        return None;
+    }
+    let len = (room * room / (room + max)).max(30.0).min(room);
+    let at = ST.with(|s| s.borrow().scroll) / max;
+    Some((w - 13.0, HEADER_H + at * (room - len), 6.0, len))
+}
+unsafe fn scroll_to(hwnd: HWND, to: f32) {
+    let to = to.clamp(0.0, scroll_max());
+    let moved = ST.with(|s| std::mem::replace(&mut s.borrow_mut().scroll, to)) != to;
+    if moved {
+        place_edits(hwnd);
+        InvalidateRect(hwnd, null(), 0);
+        UpdateWindow(hwnd); // with the text boxes, which move at once
+    }
 }
 fn field_rect(j: usize) -> (f32, f32, f32, f32) {
     let (x, y, w, _) = card_rect(j);
@@ -363,6 +402,11 @@ fn shown(r: &Row) -> bool {
 
 // ---- Drawing ----
 unsafe fn paint(hwnd: HWND) {
+    if ST.with(|s| s.borrow().scroll) > scroll_max() {
+        let max = scroll_max();
+        ST.with(|s| s.borrow_mut().scroll = max);
+        place_edits(hwnd);
+    }
     let mut ps: PAINTSTRUCT = zeroed();
     let hdc = BeginPaint(hwnd, &mut ps);
     let mut rc: RECT = zeroed();
@@ -390,16 +434,28 @@ unsafe fn circle(g: &Gfx, cx: f32, cy: f32, r: f32, color: u32) {
     g.fill_round(cx - r, cy - r, r * 2.0, r * 2.0, r, color);
 }
 
+/// Draws only below `y` for as long as it lives.
+struct Clip<'a>(&'a Gfx);
+impl<'a> Clip<'a> {
+    unsafe fn below(g: &'a Gfx, y: f32) -> Clip<'a> {
+        GdipSetClipRect(g.0, 0.0, y, 1e5, 1e5, 0 /* replace */);
+        Clip(g)
+    }
+}
+impl Drop for Clip<'_> {
+    fn drop(&mut self) {
+        unsafe { GdipResetClip(self.0 .0) };
+    }
+}
+
 unsafe fn draw(g: &Gfx) {
     let k = scale();
     let f = fonts();
     let (page, hover) = ST.with(|s| (s.borrow().page, s.borrow().hover));
 
-    // Sidebar header: a tiny pill as the logo.
-    g.fill_round(24.0 * k, 34.0 * k, 34.0 * k, 14.0 * k, 7.0 * k, argb(0x000000, 1.0));
-    g.stroke_round(24.0 * k, 34.0 * k, 34.0 * k, 14.0 * k, 7.0 * k, argb(0xFFFFFF, 0.18));
-    circle(g, 51.0 * k, 41.0 * k, 3.0 * k, argb(GOOD, 1.0));
-    g.text("Ping Widget", f.head, 70.0 * k, 22.0 * k, 150.0 * k, 22.0 * k, argb(TEXT, 1.0), 0);
+    // Sidebar header: the app's icon.
+    circle(g, 41.0 * k, 41.0 * k, 13.0 * k, argb(GOOD, 1.0));
+    g.text("Ping Island", f.head, 70.0 * k, 22.0 * k, 150.0 * k, 22.0 * k, argb(TEXT, 1.0), 0);
     g.text(concat!("Version ", env!("CARGO_PKG_VERSION")), f.desc, 70.0 * k, 43.0 * k, 150.0 * k, 18.0 * k, argb(MUTED, 1.0), 0);
 
     // Tabs.
@@ -408,7 +464,7 @@ unsafe fn draw(g: &Gfx) {
         let (x, y, w, h) = (x * k, y * k, w * k, h * k);
         if i == page {
             g.fill_round(x, y, w, h, 6.0 * k, argb(NAV_SELECTED, 1.0));
-            g.fill_round(x, y + 11.0 * k, 3.0 * k, h - 22.0 * k, 1.5 * k, argb(accent(), 1.0));
+            g.fill_round(x, y + h * 0.29, 3.0 * k, h * 0.42, 1.5 * k, argb(accent(), 1.0));
         } else if hover == Some(i) {
             g.fill_round(x, y, w, h, 6.0 * k, argb(NAV_HOVER, 1.0));
         }
@@ -423,8 +479,20 @@ unsafe fn draw(g: &Gfx) {
     g.text(p.name, f.title, cx, 24.0 * k, cw, 44.0 * k, argb(TEXT, 1.0), 0);
     g.text(p.subtitle, f.body, cx, 68.0 * k, cw, 22.0 * k, argb(MUTED, 1.0), 0);
 
-    // Setting cards.
+    // Scroll bar, when the cards don't fit.
+    if let Some((x, y, w, h)) = thumb() {
+        let held = ST.with(|s| s.borrow().grab.is_some());
+        g.fill_round(x * k, y * k, w * k, h * k, w / 2.0 * k, argb(if held { MUTED } else { TRACK }, 1.0));
+    }
+
+    // Setting cards (they scroll under the title).
+    let (_, view_h) = view();
+    let _clip = Clip::below(g, HEADER_H * k);
     for (j, row) in page_rows(page) {
+        let top = card_rect(j).1;
+        if top + 68.0 < HEADER_H || top > view_h {
+            continue; // scrolled out of sight
+        }
         let (x, y, w, h) = card_rect(j);
         let (x, y, w, h) = (x * k, y * k, w * k, h * k);
         g.fill_round(x, y, w, h, 6.0 * k, argb(CARD, 1.0));
@@ -504,7 +572,7 @@ fn info_title(i: usize) -> String {
     match i {
         10 => return outage::summary().0,
         11..=14 => return outage_at(i - 11).map(|e| outage::title(&e)).unwrap_or_default(),
-        15 if apps::exact() => return "Apps now  \u{00B7}  speed, and total since the widget started".into(),
+        15 if apps::exact() => return "Apps now  \u{00B7}  speed, and total since the app started".into(),
         15 => return "Apps online now (open connections)".into(),
         17 => return leak::summary().0,
         20..=24 => return check::card(i - 20).0,
@@ -530,7 +598,7 @@ fn info_text(i: usize) -> String {
         25 => return week::card().1,
         30..=37 => return vpnlog::card(i - 30).1,
         18 => return killswitch::status_text().into(),
-        16 => return "On: running as administrator until the widget restarts".into(),
+        16 => return "On: running as administrator until the app restarts".into(),
         11..=14 => return outage_at(i - 11).map(|e| e.detail).unwrap_or_default(),
         _ => {}
     }
@@ -584,6 +652,10 @@ unsafe fn draw_control(g: &Gfx, j: usize, ctl: Ctl) {
             g.stroke_round(x, y, w, h, 5.0 * k, argb(FIELD_EDGE, 1.0));
             if focused {
                 g.fill_round(x + 1.0 * k, y + h - 2.5 * k, w - 2.0 * k, 2.0 * k, 1.0 * k, argb(accent(), 1.0));
+            }
+            if under_title(j) {
+                let text = edit_text(ST.with(|s| s.borrow().edits[i]));
+                g.text(&text, fonts().body, x + 10.0 * k, y, w - 20.0 * k, h, argb(TEXT, 1.0), 0);
             }
         }
         Ctl::Slider(i) => {
@@ -934,12 +1006,16 @@ fn press(label: &str) {
     }
     alert(
         "Test alert".into(),
-        "Ping Widget alerts work. Real alerts look like this.".into(),
+        "Ping Island alerts work. Real alerts look like this.".into(),
         GOOD,
     );
 }
 
 // ---- Text boxes ----
+/// The text box of card `j` is scrolled (partly) under the page title.
+fn under_title(j: usize) -> bool {
+    field_rect(j).1 + 6.0 < HEADER_H
+}
 unsafe fn place_edits(hwnd: HWND) {
     let k = scale();
     let (page, edits) = ST.with(|s| (s.borrow().page, s.borrow().edits));
@@ -956,8 +1032,15 @@ unsafe fn place_edits(hwnd: HWND) {
                     ((y + (h - eh) / 2.0) * k) as i32,
                     ((w - 20.0) * k) as i32,
                     (eh * k) as i32,
-                    SWP_NOZORDER | SWP_SHOWWINDOW,
+                    SWP_NOZORDER | SWP_NOREDRAW,
                 );
+                // Partly under the title: hidden, and draw_control() draws its text instead.
+                if !under_title(j) {
+                    ShowWindow(edit, SW_SHOWNA);
+                    InvalidateRect(edit, null(), 1);
+                } else {
+                    ShowWindow(edit, SW_HIDE);
+                }
             }
             None => {
                 ShowWindow(edit, SW_HIDE);
@@ -1079,6 +1162,13 @@ fn mouse_pos(lp: LPARAM) -> (f32, f32) {
     ((lp & 0xFFFF) as i16 as f32 / k, ((lp >> 16) & 0xFFFF) as i16 as f32 / k)
 }
 
+unsafe fn drag_thumb(hwnd: HWND, y: f32) {
+    let Some(grab) = ST.with(|s| s.borrow().grab) else { return };
+    let Some((_, _, _, len)) = thumb() else { return };
+    let room = view().1 - HEADER_H - 8.0 - len;
+    scroll_to(hwnd, (y - grab - HEADER_H) / room.max(1.0) * scroll_max());
+}
+
 unsafe fn drag_to(hwnd: HWND, x: f32) {
     let page = ST.with(|s| s.borrow().page);
     let Some(i) = ST.with(|s| s.borrow().drag) else { return };
@@ -1102,12 +1192,57 @@ pub unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             SetBkColor(dc, colorref(FIELD));
             return field_brush() as LRESULT;
         }
+        WM_SIZE => {
+            if wp != SIZE_MINIMIZED as usize {
+                let k = scale();
+                let size = ((lp & 0xFFFF) as f32 / k, ((lp >> 16) & 0xFFFF) as f32 / k);
+                ST.with(|s| s.borrow_mut().view = size);
+                if SETTINGS_HWND.load(Relaxed) == hwnd {
+                    let max = scroll_max();
+                    ST.with(|s| {
+                        let mut s = s.borrow_mut();
+                        s.scroll = s.scroll.min(max);
+                    });
+                    place_edits(hwnd);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+        }
+        WM_GETMINMAXINFO => {
+            let k = scale();
+            let (w, h) = frame(MIN_W * k, MIN_H * k);
+            (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: w, y: h };
+        }
+        WM_EXITSIZEMOVE => remember_size(hwnd),
+        WM_MOUSEWHEEL => {
+            let notches = ((wp >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+            let at = ST.with(|s| s.borrow().scroll);
+            scroll_to(hwnd, at - notches * CARD_STEP);
+        }
         WM_LBUTTONDOWN => {
             let (x, y) = mouse_pos(lp);
             let page = ST.with(|s| s.borrow().page);
+            // The scroll bar: drag the thumb, or click beside it to jump there.
+            if let Some((_, ty, _, th)) = thumb().filter(|t| x >= t.0 - 5.0 && y >= HEADER_H) {
+                SetFocus(hwnd);
+                let on = y >= ty && y < ty + th;
+                ST.with(|s| s.borrow_mut().grab = Some(if on { y - ty } else { th / 2.0 }));
+                SetCapture(hwnd);
+                drag_thumb(hwnd, y);
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
+            // Cards scrolled under the title can't be clicked there.
+            if x >= SIDEBAR_W && y < HEADER_H {
+                SetFocus(hwnd);
+                return 0;
+            }
             if let Some(i) = nav_at(x, y) {
                 SetFocus(hwnd); // leaves any text box, which applies it
-                ST.with(|s| s.borrow_mut().page = i);
+                ST.with(|s| {
+                    let mut s = s.borrow_mut();
+                    (s.page, s.scroll) = (i, 0.0);
+                });
                 place_edits(hwnd);
                 InvalidateRect(hwnd, null(), 0);
             } else if let Some((i, _)) = slider_at(page, x, y) {
@@ -1170,7 +1305,9 @@ pub unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_MOUSEMOVE => {
             let (x, y) = mouse_pos(lp);
-            if ST.with(|s| s.borrow().drag.is_some()) {
+            if ST.with(|s| s.borrow().grab.is_some()) {
+                drag_thumb(hwnd, y);
+            } else if ST.with(|s| s.borrow().drag.is_some()) {
                 drag_to(hwnd, x);
             } else {
                 let hover = nav_at(x, y);
@@ -1187,12 +1324,17 @@ pub unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
         }
         WM_LBUTTONUP => {
+            if ST.with(|s| s.borrow_mut().grab.take()).is_some() {
+                ReleaseCapture();
+                InvalidateRect(hwnd, null(), 0);
+            }
             if ST.with(|s| s.borrow_mut().drag.take()).is_some() {
                 ReleaseCapture();
                 apply(hwnd);
             }
         }
         WM_CAPTURECHANGED => {
+            ST.with(|s| s.borrow_mut().grab = None);
             if ST.with(|s| s.borrow_mut().drag.take()).is_some() {
                 apply(hwnd);
             }
@@ -1218,12 +1360,36 @@ pub unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_CLOSE => {
             SetFocus(hwnd);
+            remember_size(hwnd);
             DestroyWindow(hwnd);
         }
         WM_DESTROY => SETTINGS_HWND.store(null_mut(), Relaxed),
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     0
+}
+
+const STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+
+/// The window's outer size for an inside of w x h (real pixels).
+unsafe fn frame(w: f32, h: f32) -> (i32, i32) {
+    let mut r = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
+    AdjustWindowRectEx(&mut r, STYLE, 0, 0);
+    (r.right - r.left, r.bottom - r.top)
+}
+
+/// Keeps the size for next time (not that of a maximised or minimised window).
+unsafe fn remember_size(hwnd: HWND) {
+    if IsZoomed(hwnd) != 0 || IsIconic(hwnd) != 0 {
+        return;
+    }
+    let (w, h) = view();
+    let mut cfg = CONFIG.lock().unwrap().clone();
+    if (cfg.set_w, cfg.set_h) != (w.round() as u32, h.round() as u32) {
+        (cfg.set_w, cfg.set_h) = (w.round() as u32, h.round() as u32);
+        *CONFIG.lock().unwrap() = cfg.clone();
+        save_config(&cfg);
+    }
 }
 
 /// The settings window is open.
@@ -1241,7 +1407,10 @@ pub unsafe fn open_at(page: usize) {
     open();
     let hwnd = SETTINGS_HWND.load(Relaxed);
     if !hwnd.is_null() {
-        ST.with(|s| s.borrow_mut().page = page.min(PAGES.len() - 1));
+        ST.with(|s| {
+            let mut s = s.borrow_mut();
+            (s.page, s.scroll) = (page.min(PAGES.len() - 1), 0.0);
+        });
         place_edits(hwnd);
         InvalidateRect(hwnd, null(), 0);
     }
@@ -1260,6 +1429,8 @@ pub unsafe fn open() {
     ST.with(|s| {
         let mut s = s.borrow_mut();
         s.page = 0;
+        s.scroll = 0.0;
+        s.grab = None;
         s.hover = None;
         s.drag = None;
         s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min), snap(3, cfg.see_through)];
@@ -1268,17 +1439,16 @@ pub unsafe fn open() {
     });
 
     let k = scale();
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    let mut r = RECT { left: 0, top: 0, right: (WIN_W * k) as i32, bottom: (WIN_H * k) as i32 };
-    AdjustWindowRectEx(&mut r, style, 0, 0);
-    let (w, h) = (r.right - r.left, r.bottom - r.top);
     let mut wa: RECT = zeroed();
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as *mut c_void, 0);
+    // As big as last time, if the screen has room for it.
+    let (w, h) = frame((cfg.set_w as f32).max(MIN_W) * k, (cfg.set_h as f32).max(MIN_H) * k);
+    let (w, h) = (w.min(wa.right - wa.left), h.min(wa.bottom - wa.top));
     let hwnd = CreateWindowExW(
         0,
-        wide("PingWidgetSettings").as_ptr(),
-        wide("Ping Widget Settings").as_ptr(),
-        style,
+        wide("PingIslandSettings").as_ptr(),
+        wide("Ping Island Settings").as_ptr(),
+        STYLE,
         (wa.left + wa.right - w) / 2,
         (wa.top + wa.bottom - h) / 2,
         w,
@@ -1291,9 +1461,8 @@ pub unsafe fn open() {
     SETTINGS_HWND.store(hwnd, Relaxed);
 
     title_bar(hwnd);
-    let icon = make_icon(GOOD);
-    SendMessageW(hwnd, WM_SETICON, 0, icon as LPARAM);
-    SendMessageW(hwnd, WM_SETICON, 1, icon as LPARAM);
+    SendMessageW(hwnd, WM_SETICON, 0, app_icon(SM_CXSMICON) as LPARAM);
+    SendMessageW(hwnd, WM_SETICON, 1, app_icon(SM_CXICON) as LPARAM);
 
     let texts = [cfg.host.clone(), cfg.vpn_match.clone(), cfg.router.clone(), cfg.dns_name.clone(), cfg.more_hosts[0].clone(), cfg.more_hosts[1].clone()];
     let mut edits = [null_mut(); 6];

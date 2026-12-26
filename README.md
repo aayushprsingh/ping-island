@@ -1,4 +1,6 @@
-# Ping Widget
+<img src="assets/icon.png" width="64" alt="">
+
+# Ping Island
 
 A small Windows widget that sits above the taskbar clock and shows your ping and whether your VPN is connected. Point at it and it opens into a larger panel with a graph, your VPN location and your speeds.
 
@@ -30,9 +32,9 @@ It is written in Rust with plain Win32 calls. It is one small exe with no instal
 
 ## Using it
 
-Run `pingwidget.exe`. Point at the bar to open the panel, and double-click to keep it open. Right-click it, or its icon in the taskbar's hidden icons, for the settings.
+Run `pingisland.exe`. Point at the bar to open the panel, and double-click to keep it open. Right-click it, or its icon in the taskbar's hidden icons, for the settings.
 
-Some parts need administrator rights: the kill switch, blocked apps and exact usage per app. The widget asks Windows for them when you turn those on.
+Some parts need administrator rights: the kill switch, blocked apps and exact usage per app. The app asks Windows for them when you turn those on.
 
 The kill switch is off by default. Try it at a moment when losing your connection doesn't matter. Connect your VPN once before you turn it on: the widget then learns its program and server, and lets those through so the VPN can reconnect. If your VPN still can't reconnect, add its app under App access.
 
@@ -44,7 +46,7 @@ You need [Rust](https://rustup.rs). The toolchain file picks the GNU version, so
 cargo build --release
 ```
 
-The result is `target\release\pingwidget.exe`. Run the tests with `cargo test`.
+The result is `target\release\pingisland.exe`. Run the tests with `cargo test`.
 
 It is made for Windows 11.
 

@@ -208,7 +208,7 @@ pub fn nearby(ip: &IpAddr) -> bool {
 }
 
 fn path() -> std::path::PathBuf {
-    std::env::current_exe().unwrap_or_default().with_file_name("pingwidget-leaks.txt")
+    std::env::current_exe().unwrap_or_default().with_file_name("pingisland-leaks.txt")
 }
 
 /// Opens the full log (in Notepad, or whatever opens .txt files).
@@ -216,7 +216,7 @@ pub fn open_log() {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     let p = path();
     if !p.exists() {
-        let _ = std::fs::write(&p, "Apps that went around the VPN (from Ping Widget's leak watch)\n\n");
+        let _ = std::fs::write(&p, "Apps that went around the VPN (from Ping Island's leak watch)\n\n");
     }
     let p = wide(&p.to_string_lossy());
     unsafe { ShellExecuteW(null_mut(), wide("open").as_ptr(), p.as_ptr(), null(), null(), SW_SHOWNORMAL) };

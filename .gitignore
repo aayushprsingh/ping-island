@@ -2,5 +2,5 @@
 *.ini
 
 # settings and history the widget writes
-pingwidget*.txt
+pingisland*.txt
 ping-report-*.csv

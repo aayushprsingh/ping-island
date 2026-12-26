@@ -171,7 +171,7 @@ fn step(ip: Option<Ipv4Addr>, hops: Option<u8>) -> Step {
 }
 
 unsafe fn probe(icmp: HANDLE, ip: Ipv4Addr, hops: Option<u8>) -> Option<i32> {
-    let data = *b"pingwidget-probe";
+    let data = *b"pingisland-probe";
     let mut reply = [0u64; 32];
     let mut opt: IP_OPTION_INFORMATION = zeroed();
     opt.Ttl = hops.unwrap_or(128);

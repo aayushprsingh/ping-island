@@ -1,5 +1,5 @@
 // Data used: since the PC started (Windows' own adapter counters), and today /
-// this month, which the widget adds up itself and saves in pingwidget-usage.ini
+// this month, which the widget adds up itself and saves in pingisland-usage.ini
 // so they survive restarts. Only real Wi-Fi / Ethernet adapters are counted
 // (see total_bytes), so VPN traffic isn't counted twice.
 //
@@ -78,7 +78,7 @@ fn today() -> (u16, u16, u16) {
 }
 
 fn path() -> std::path::PathBuf {
-    config_path().with_file_name("pingwidget-usage.ini")
+    config_path().with_file_name("pingisland-usage.ini")
 }
 
 /// Starts a new day / month when the date has moved on.

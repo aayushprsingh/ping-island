@@ -11,4 +11,4 @@ First numbered version.
 - Speed test, outage history, "Where is it slow?" and a report file
 - Several servers, 24-hour graph, VPN location comparison
 - Kill switch, app access lists and leak watch
-- Settings for position, screen, colours and start with Windows
+- Settings for position, screen, colours and start with Windows, in a window you can resize

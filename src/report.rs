@@ -17,7 +17,7 @@ fn head(names: &str) -> String {
 
 pub fn text() -> String {
     let mut out = String::from("\u{FEFF}"); // so Excel reads it as UTF-8
-    out += &row(&["Ping Widget report".into(), outage::stamp(outage::now())]);
+    out += &row(&["Ping Island report".into(), outage::stamp(outage::now())]);
     out += "\r\nOUTAGES\r\n";
     out += &head("Started,Ended,Seconds,What,Details");
     for e in outage::EVENTS.lock().unwrap().iter() {

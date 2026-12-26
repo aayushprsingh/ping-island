@@ -22,7 +22,7 @@
 // "Keep blocking if it closes" (off unless chosen) uses filters that stay instead.
 // They are never marked persistent, so restarting the PC always clears them. The
 // next copy running as administrator takes them over, or removes them. A note next
-// to the exe (pingwidget-block.txt) says they're there, for copies that can't look.
+// to the exe (pingisland-block.txt) says they're there, for copies that can't look.
 //
 // Needs administrator.
 
@@ -158,7 +158,7 @@ pub fn set(on: bool) {
 
 // ---- The block that stays when the widget closes ----
 fn note_path() -> std::path::PathBuf {
-    std::env::current_exe().unwrap_or_default().with_file_name("pingwidget-block.txt")
+    std::env::current_exe().unwrap_or_default().with_file_name("pingisland-block.txt")
 }
 /// When the PC started (seconds since 1970).
 fn boot_time() -> u64 {
@@ -174,7 +174,7 @@ pub fn kept() -> bool {
 }
 fn write_note() -> bool {
     let text = format!(
-        "{}\r\nPing Widget's kill switch is on and set to keep blocking when the widget closes.\r\nTo get the internet back: open Ping Widget and turn the kill switch off, or restart the PC.\r\n",
+        "{}\r\nPing Island's kill switch is on and set to keep blocking when the widget closes.\r\nTo get the internet back: open Ping Island and turn the kill switch off, or restart the PC.\r\n",
         boot_time()
     );
     std::fs::write(note_path(), text).is_ok()
@@ -298,7 +298,7 @@ impl Engine {
         if FwpmEngineOpen0(null(), RPC_C_AUTHN_WINNT, null(), &session, &mut handle) != 0 {
             return None;
         }
-        let mut name = wide("Ping Widget kill switch");
+        let mut name = wide("Ping Island kill switch");
         let mut sub: FWPM_SUBLAYER0 = zeroed();
         sub.subLayerKey = group(keep);
         sub.displayData.name = name.as_mut_ptr();
@@ -550,7 +550,7 @@ unsafe fn with_app(path: &str, mut f: impl FnMut(&mut [FWPM_FILTER_CONDITION0]))
 }
 
 unsafe fn add_filter(engine: HANDLE, group: GUID, layer: GUID, weight: u8, action: u32, conds: &mut [FWPM_FILTER_CONDITION0]) -> Option<u64> {
-    let mut name = wide("Ping Widget kill switch");
+    let mut name = wide("Ping Island kill switch");
     let mut f: FWPM_FILTER0 = zeroed();
     f.displayData.name = name.as_mut_ptr();
     f.layerKey = layer;
@@ -636,7 +636,7 @@ fn own_folder(path: &str) -> bool {
 
 // ---- Getting to know the VPN ----
 /// The servers and programs of the VPNs used so far, so that any VPN can reconnect
-/// through the block, whatever it's called. Kept in pingwidget-known-vpn.txt.
+/// through the block, whatever it's called. Kept in pingisland-known-vpn.txt.
 #[derive(Default)]
 struct Known {
     servers: Vec<IpAddr>, // latest first
@@ -645,7 +645,7 @@ struct Known {
 
 impl Known {
     fn path() -> std::path::PathBuf {
-        config_path().with_file_name("pingwidget-known-vpn.txt")
+        config_path().with_file_name("pingisland-known-vpn.txt")
     }
     fn load() -> Known {
         Known::parse(&std::fs::read_to_string(Known::path()).unwrap_or_default())

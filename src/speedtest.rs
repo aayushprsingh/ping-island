@@ -1,7 +1,7 @@
 // Speed test against Cloudflare's speed test servers (speed.cloudflare.com):
 // idle ping, then about 8 s of download and 8 s of upload over a few parallel
 // connections, with the ping measured again while the line is busy.
-// Results are kept in pingwidget-speed.txt next to the exe.
+// Results are kept in pingisland-speed.txt next to the exe.
 
 use super::*;
 use windows_sys::Win32::NetworkManagement::IpHelper::IcmpCloseHandle;
@@ -460,7 +460,7 @@ impl Drop for Http {
 impl Http {
     fn open() -> Option<Http> {
         unsafe {
-            let session = WinHttpOpen(wide("PingWidget").as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0);
+            let session = WinHttpOpen(wide("PingIsland").as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0);
             if session.is_null() {
                 return None;
             }
@@ -650,7 +650,7 @@ pub fn loss_text(pct: f64) -> String {
 
 // ---- Saved results ----
 fn path() -> std::path::PathBuf {
-    std::env::current_exe().unwrap_or_default().with_file_name("pingwidget-speed.txt")
+    std::env::current_exe().unwrap_or_default().with_file_name("pingisland-speed.txt")
 }
 
 pub fn load() {
