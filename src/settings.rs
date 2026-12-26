@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 
 // ---- Look (logical pixels, colours 0xRRGGBB) ----
 const WIN_W: f32 = 760.0;
-const WIN_H: f32 = 660.0; // room for seven cards
+const WIN_H: f32 = 736.0; // room for eight cards
 const SIDEBAR_W: f32 = 232.0;
 const BG: u32 = 0x202020;
 const CARD: u32 = 0x2B2B2B;
@@ -91,6 +91,8 @@ const ROWS: &[Row] = &[
     Row { page: 3, title: "Internet down", desc: "Offline, and back online", ctl: Ctl::Toggle(2) },
     Row { page: 3, title: "Websites not loading", desc: "DNS fails, and works again", ctl: Ctl::Toggle(5) },
     Row { page: 3, title: "Slow connection", desc: "Slow for 30 seconds in a row", ctl: Ctl::Toggle(3) },
+    Row { page: 3, title: "Router down", desc: "Stops answering, and is back", ctl: Ctl::Toggle(10) },
+    Row { page: 3, title: "Weak Wi-Fi", desc: "Signal weak for 30 seconds", ctl: Ctl::Toggle(9) },
     Row { page: 3, title: "Windows notification too", desc: "Hidden by Do not disturb", ctl: Ctl::Toggle(4) },
     Row { page: 3, title: "Test alert", desc: "Send a sample notification now", ctl: Ctl::Button("Send test") },
     Row { page: 2, title: "VPN adapter", desc: "Empty finds it automatically", ctl: Ctl::Text(1) },
@@ -167,14 +169,14 @@ struct State {
     hover: Option<usize>, // hovered tab
     drag: Option<usize>,  // slider being dragged
     value: [u32; 4],
-    toggles: [bool; 9],
+    toggles: [bool; 11],
     edits: [HWND; 4],
     choice: [u32; CHOICES],
 }
 
 thread_local! {
     static ST: RefCell<State> = const {
-        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2, 8], toggles: [false; 9], edits: [null_mut(); 4], choice: [0; CHOICES] })
+        RefCell::new(State { page: 0, hover: None, drag: None, value: [2, 150, 2, 8], toggles: [false; 11], edits: [null_mut(); 4], choice: [0; CHOICES] })
     };
 }
 
@@ -799,6 +801,8 @@ unsafe fn apply(hwnd: HWND) {
     cfg.alert_dns = toggles[5];
     cfg.kill_switch = toggles[7];
     cfg.tooltips = toggles[8];
+    cfg.alert_weak = toggles[9];
+    cfg.alert_router = toggles[10];
     if toggles[6] != autostart_on() {
         set_autostart(toggles[6]); // kept in Windows' startup list, not in the ini
     }
@@ -1035,7 +1039,7 @@ pub unsafe fn open() {
         s.hover = None;
         s.drag = None;
         s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min), snap(3, cfg.see_through)];
-        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch, cfg.tooltips];
+        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch, cfg.tooltips, cfg.alert_weak, cfg.alert_router];
         s.choice = [cfg.position, cfg.accent, cfg.theme, cfg.open_click as u32, cfg.screen];
     });
 
