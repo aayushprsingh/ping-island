@@ -63,6 +63,7 @@ enum Ctl {
     Info(usize),   // read-only text from info_text(): 0 = VPN found now, 1-3 = data used, 4-9 = speed tests, 10-14 = outages
     Button(&'static str), // a push button with this label (see press())
     App(usize),           // a program the kill switch lets through: index into ks_allow, with a Remove button
+    Chart,                // the speed test results as small bars, oldest to newest
     Choice(usize),        // one of a few options, ‹ › to step through them: index into CHOICES / State::choice
 }
 
@@ -103,6 +104,7 @@ const ROWS: &[Row] = &[
     Row { page: 4, title: "Exact app usage", desc: "Restarts it as admin", ctl: Ctl::Button("Turn on") },
     Row { page: 4, title: "Exact app usage", desc: "", ctl: Ctl::Info(16) },
     // Speed test results: the title comes from the result too (empty title = info_title()).
+    Row { page: 5, title: "", desc: "", ctl: Ctl::Chart },
     Row { page: 5, title: "", desc: "", ctl: Ctl::Info(4) },
     Row { page: 5, title: "", desc: "", ctl: Ctl::Info(5) },
     Row { page: 5, title: "", desc: "", ctl: Ctl::Info(6) },
@@ -282,6 +284,7 @@ fn shown(r: &Row) -> bool {
         Ctl::Info(i @ 5..=9) => speedtest::RESULTS.lock().unwrap().len() > i - 4,
         Ctl::Info(i @ 11..=14) => outage::EVENTS.lock().unwrap().len() > i - 11,
         Ctl::Info(16) => apps::exact(),                 // on: say so ...
+        Ctl::Chart => speedtest::RESULTS.lock().unwrap().len() >= 2, // a chart needs two results
         Ctl::Button("Turn on") => !apps::exact(),       // ... off: the button to turn it on
         Ctl::Info(19) => CONFIG.lock().unwrap().ks_allow.is_empty(),
         Ctl::App(n) => n < CONFIG.lock().unwrap().ks_allow.len(),
@@ -364,6 +367,7 @@ unsafe fn draw(g: &Gfx) {
         let allowed = |n: usize| CONFIG.lock().unwrap().ks_allow.get(n).cloned().unwrap_or_default();
         let desc = match row.ctl {
             Ctl::Info(i) => info_text(i),
+            Ctl::Chart => String::new(),
             Ctl::Toggle(7) => killswitch::status_text().to_string(),
             Ctl::App(n) => allowed(n),
             Ctl::Button("Add app") if CONFIG.lock().unwrap().ks_allow.len() >= ALLOW_MAX => format!("Up to {ALLOW_MAX} apps: remove one to add another"),
@@ -371,6 +375,11 @@ unsafe fn draw(g: &Gfx) {
         };
         let title = match row.ctl {
             Ctl::Info(i) if row.title.is_empty() => info_title(i),
+            Ctl::Chart => {
+                let r = speedtest::RESULTS.lock().unwrap();
+                let top = r.iter().map(|e| e.down.max(e.up)).fold(0.0, f64::max);
+                format!("Last {} tests  \u{00B7}  top {} Mbps", r.len(), speedtest::mbps(top))
+            }
             Ctl::App(n) => apps::display_name(&allowed(n)),
             _ => row.title.to_string(),
         };
@@ -521,6 +530,7 @@ unsafe fn draw_control(g: &Gfx, j: usize, ctl: Ctl) {
                 g.text(name, f.body, x + arrow, y, w - arrow * 2.0, h, argb(TEXT, 1.0), 1);
             }
         }
+        Ctl::Chart => draw_chart(g, j),
         Ctl::Button(label) => {
             let (x, y, w, h) = button_rect(j);
             let (x, y, w, h) = (x * k, y * k, w * k, h * k);
@@ -534,6 +544,44 @@ unsafe fn draw_control(g: &Gfx, j: usize, ctl: Ctl) {
             g.fill_round(x, y, w, h, 5.0 * k, argb(FIELD, 1.0));
             g.stroke_round(x, y, w, h, 5.0 * k, argb(FIELD_EDGE, 1.0));
             g.text("Remove", f.body, x, y, w, h, argb(TEXT, 1.0), 1);
+        }
+    }
+}
+
+const CHART_DOWN: u32 = 0x6FA8FF; // download bars (blue, like the island's graph)
+const CHART_UP: u32 = 0xB48CFF; // upload bars (purple)
+
+/// The speed test chart on card j: a legend at the top right, then a pair of bars
+/// (download, upload) per test, oldest on the left, scaled to the fastest.
+unsafe fn draw_chart(g: &Gfx, j: usize) {
+    let k = scale();
+    let f = fonts();
+    let (x, y, w, h) = card_rect(j);
+    let (x, y, w, h) = (x * k, y * k, w * k, h * k);
+    let results = speedtest::RESULTS.lock().unwrap();
+    // Legend: "■ Download  ■ Upload" on the title's line, at the right.
+    let mut lx = x + w - 18.0 * k;
+    for (label, color) in [("Upload", CHART_UP), ("Download", CHART_DOWN)] {
+        let tw = g.text_width(label, f.desc) + 4.0 * k;
+        lx -= tw;
+        g.text(label, f.desc, lx, y + 13.0 * k, tw, 22.0 * k, argb(MUTED, 1.0), 0);
+        lx -= 12.0 * k;
+        g.fill_round(lx, y + 20.0 * k, 8.0 * k, 8.0 * k, 2.0 * k, argb(color, 1.0));
+        lx -= 12.0 * k;
+    }
+    // Bars along the bottom of the card.
+    let top = results.iter().map(|e| e.down.max(e.up)).fold(0.0, f64::max).max(0.1);
+    let (bx, bw) = (x + 18.0 * k, w - 36.0 * k);
+    let (base, bh) = (y + h - 8.0 * k, 24.0 * k);
+    let slot = bw / results.len().max(1) as f32;
+    let bar = (slot * 0.36).clamp(1.5 * k, 8.0 * k);
+    g.line(bx, base, bx + bw, base, argb(0xFFFFFF, 0.10), k);
+    for (i, e) in results.iter().rev().enumerate() {
+        let sx = bx + i as f32 * slot + slot / 2.0;
+        for (n, (v, color)) in [(e.down, CHART_DOWN), (e.up, CHART_UP)].into_iter().enumerate() {
+            let hgt = ((v / top) as f32 * bh).max(1.0 * k);
+            let left = sx - bar - 0.5 * k + n as f32 * (bar + 1.0 * k);
+            g.fill_round(left, base - hgt, bar, hgt, (bar / 3.0).min(2.0 * k), argb(color, 1.0));
         }
     }
 }
