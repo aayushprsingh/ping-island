@@ -46,7 +46,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 // ---- Look and feel (logical pixels at 100% scaling, colours 0xRRGGBB) ----
-const PILL_W: f32 = 120.0; // room for the ping, and the padlock + "VPN" at the right
+const PILL_W: f32 = 134.0; // room for the ping, and the shield + padlock + "VPN" at the right
 const PILL_TRAFFIC_W: f32 = 132.0; // extra bar width when it shows upload/download
 const PILL_PING_W: f32 = 58.0; // room for "1703 ms" in the bar
 const PILL_SPEED_W: f32 = 60.0; // room for each of "↑ 999 KB" / "↓ 1.2 MB"
@@ -1474,36 +1474,53 @@ unsafe fn draw_lock(g: &Gfx, x: f32, cy: f32, open: bool, color: u32) {
     }
 }
 
-/// A small shield, 8 x 10 logical px, its left edge at x and centred on cy: the kill
-/// switch. Filled while it's in force, an outline otherwise.
-unsafe fn draw_shield(g: &Gfx, x: f32, cy: f32, filled: bool, color: u32) {
+/// A small shield, 9 x 11 logical px, its left edge at x and centred on cy: the kill
+/// switch. Arched top, straight sides that curve in to a point. `mark`: a check mark
+/// cut out of a filled shield (in force), a bar (blocking), or none (an outline).
+#[derive(Clone, Copy, PartialEq)]
+enum ShieldMark { Check, Bar, Outline }
+unsafe fn draw_shield(g: &Gfx, x: f32, cy: f32, mark: ShieldMark, color: u32) {
     let k = scale();
-    let (w, h) = (8.0 * k, 10.0 * k);
+    let (w, h) = (9.0 * k, 11.0 * k);
     let (top, mid) = (cy - h / 2.0, x + w / 2.0);
-    let pts = [
-        (x, top + 1.2 * k),
-        (mid, top),
-        (x + w, top + 1.2 * k),
-        (x + w, top + h * 0.45),
-        (mid, top + h),
-        (x, top + h * 0.45),
-    ];
-    if filled {
-        g.fill_poly(&pts, color);
-    } else {
-        let mut ring = pts.to_vec();
-        ring.push(pts[0]);
-        g.stroke(&ring, color, 1.2 * k);
+    // Quadratic curve from a to b bent towards c, as points (a left out).
+    let quad = |a: (f32, f32), c: (f32, f32), b: (f32, f32), out: &mut Vec<(f32, f32)>| {
+        for i in 1..=8 {
+            let t = i as f32 / 8.0;
+            let u = 1.0 - t;
+            out.push((u * u * a.0 + 2.0 * u * t * c.0 + t * t * b.0, u * u * a.1 + 2.0 * u * t * c.1 + t * t * b.1));
+        }
+    };
+    let shoulder = top + 0.18 * h; // where the top meets the sides
+    let waist = top + 0.52 * h; // where the sides start curving in
+    let mut pts = vec![(x, shoulder)];
+    quad((x, shoulder), (mid - 0.18 * w, shoulder), (mid, top), &mut pts); // top, left half
+    quad((mid, top), (mid + 0.18 * w, shoulder), (x + w, shoulder), &mut pts); // top, right half
+    pts.push((x + w, waist));
+    quad((x + w, waist), (x + w, top + 0.84 * h), (mid, top + h), &mut pts); // right side to the point
+    quad((mid, top + h), (x, top + 0.84 * h), (x, waist), &mut pts); // back up the left side
+    pts.push((x, shoulder));
+    if mark == ShieldMark::Outline {
+        g.stroke(&pts, color, 1.15 * k);
+        return;
+    }
+    g.fill_poly(&pts, color);
+    let ink = argb(0x101014, 0.85); // dark, cut out of the shield
+    match mark {
+        ShieldMark::Check => {
+            let c = [(mid - 2.2 * k, cy + 0.1 * k), (mid - 0.6 * k, cy + 1.7 * k), (mid + 2.3 * k, cy - 1.6 * k)];
+            g.stroke(&c, ink, 1.3 * k);
+        }
+        _ => g.stroke(&[(mid - 2.0 * k, cy + 0.2 * k), (mid + 2.0 * k, cy + 0.2 * k)], ink, 1.4 * k),
     }
 }
-
-/// Kill switch look: (filled, colour) for the shield.
-fn kill_look() -> (bool, u32) {
+/// Kill switch look: (mark, colour) for the shield.
+fn kill_look() -> (ShieldMark, u32) {
     match *killswitch::STATE.lock().unwrap() {
-        killswitch::State::Active if killswitch::blocking() => (true, BAD),
-        killswitch::State::Active => (true, VPN_ON),
-        killswitch::State::Paused => (false, SLOW),
-        _ => (false, MUTED),
+        killswitch::State::Active if killswitch::blocking() => (ShieldMark::Bar, BAD),
+        killswitch::State::Active => (ShieldMark::Check, VPN_ON),
+        killswitch::State::Paused => (ShieldMark::Outline, SLOW),
+        _ => (ShieldMark::Outline, MUTED),
     }
 }
 
@@ -1579,13 +1596,12 @@ unsafe fn draw_pill(g: &Gfx, w: f32, h: f32, st: &Status, a: f32) {
     let vpn_color = vpn_color();
     let vpn_w = g.text_width("VPN", res.pill_small);
     g.text("VPN", res.pill_small, 0.0, 0.0, w - pad, h, argb(vpn_color, a), 2);
-    if CONFIG.lock().unwrap().kill_switch {
-        let (filled, color) = kill_look();
-        let color = if color == MUTED { vpn_color } else { color };
-        draw_shield(g, w - pad - vpn_w - 3.0 * k - 8.0 * k, h / 2.0, filled, argb(color, a));
-    } else {
-        draw_lock(g, w - pad - vpn_w - 3.0 * k - 7.0 * k, h / 2.0, vpn_state() != VpnState::On, argb(vpn_color, a));
-    }
+    let lock_x = w - pad - vpn_w - 3.0 * k - 7.0 * k;
+    draw_lock(g, lock_x, h / 2.0, vpn_state() != VpnState::On, argb(vpn_color, a));
+    // The kill switch's shield before it: green with a check while it holds, red while
+    // it blocks, amber outline while paused, grey outline when off.
+    let (mark, color) = kill_look();
+    draw_shield(g, lock_x - 6.0 * k - 9.0 * k, h / 2.0, mark, argb(color, a));
 }
 
 unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
@@ -1617,11 +1633,11 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     g.text(chip_text, res.small_bold, chip_x + 6.0 * k + lock_w + 2.0 * k, chip_y, chip_w - lock_w - 10.0 * k, chip_h, argb(chip_fg, a), 1);
     // Kill switch button: a shield in a circle; click to switch it (after a confirm card).
     let ks = [chip_x - 5.0 * k - chip_h, chip_y, chip_h, chip_h];
-    let (ks_filled, ks_color) = kill_look();
+    let (ks_mark, ks_color) = kill_look();
     let ks_bg = if ks_color == MUTED { 0xFFFFFF } else { ks_color };
     let ks_alpha = if mouse_over(ks) { 0.30 } else if ks_color == MUTED { 0.08 } else { 0.22 };
     g.fill_round(ks[0], ks[1], ks[2], ks[3], chip_h / 2.0, argb(ks_bg, ks_alpha * a));
-    draw_shield(g, ks[0] + chip_h / 2.0 - 4.0 * k, chip_y + chip_h / 2.0, ks_filled, argb(ks_color, a));
+    draw_shield(g, ks[0] + chip_h / 2.0 - 4.5 * k, chip_y + chip_h / 2.0, ks_mark, argb(ks_color, a));
     *KILL_ICON.lock().unwrap() = ks;
     let chip_w = chip_w + chip_h + 5.0 * k; // the header makes room for both
     let header = match LAN.lock().unwrap().clone() {
