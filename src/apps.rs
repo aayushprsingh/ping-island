@@ -90,7 +90,12 @@ pub fn apps_loop() {
                 let key = (c.v6, c.row);
                 let counts = unsafe { read_counts(c) };
                 let (down, up) = match (counts, seen.get(&key)) {
-                    (Some(now), Some(&before)) => (now.0.saturating_sub(before.0), now.1.saturating_sub(before.1)),
+                    (Some(now), Some(&before)) => {
+                        // A counter that went back, or a jump no line can carry (16 GB in one
+                        // look), is a bad reading: count nothing this time.
+                        let (d, u) = (now.0.wrapping_sub(before.0), now.1.wrapping_sub(before.1));
+                        if d > 1 << 34 || u > 1 << 34 { (0, 0) } else { (d, u) }
+                    }
                     // Counting was off: switch it on; it counts from zero from now.
                     (None, _) => {
                         unsafe { enable_counts(c) };
@@ -195,16 +200,20 @@ fn connections() -> Vec<Conn> {
 }
 
 /// (bytes in, bytes out) since counting was switched on; None while it's off.
+/// Windows answers "fine" for a connection whose counting is off too, with
+/// "not available" (all ones) in the byte fields, so ask whether it's on first.
 unsafe fn read_counts(c: &Conn) -> Option<(u64, u64)> {
+    let mut rw: TCP_ESTATS_DATA_RW_v0 = zeroed();
     let mut rod: TCP_ESTATS_DATA_ROD_v0 = zeroed();
-    let size = size_of::<TCP_ESTATS_DATA_ROD_v0>() as u32;
-    let rod_p = &mut rod as *mut _ as *mut u8;
+    let (rw_p, rw_size) = (&mut rw as *mut _ as *mut u8, size_of::<TCP_ESTATS_DATA_RW_v0>() as u32);
+    let (rod_p, rod_size) = (&mut rod as *mut _ as *mut u8, size_of::<TCP_ESTATS_DATA_ROD_v0>() as u32);
     let err = if c.v6 {
-        GetPerTcp6ConnectionEStats(c.row.as_ptr() as *const MIB_TCP6ROW, TcpConnectionEstatsData, null_mut(), 0, 0, null_mut(), 0, 0, rod_p, 0, size)
+        GetPerTcp6ConnectionEStats(c.row.as_ptr() as *const MIB_TCP6ROW, TcpConnectionEstatsData, rw_p, 0, rw_size, null_mut(), 0, 0, rod_p, 0, rod_size)
     } else {
-        GetPerTcpConnectionEStats(c.row.as_ptr() as *const MIB_TCPROW_LH, TcpConnectionEstatsData, null_mut(), 0, 0, null_mut(), 0, 0, rod_p, 0, size)
+        GetPerTcpConnectionEStats(c.row.as_ptr() as *const MIB_TCPROW_LH, TcpConnectionEstatsData, rw_p, 0, rw_size, null_mut(), 0, 0, rod_p, 0, rod_size)
     };
-    (err == 0).then_some((rod.DataBytesIn, rod.DataBytesOut))
+    const SANE: u64 = 1 << 50; // a petabyte: anything above is "not available", not bytes
+    (err == 0 && rw.EnableCollection != 0 && rod.DataBytesIn < SANE && rod.DataBytesOut < SANE).then_some((rod.DataBytesIn, rod.DataBytesOut))
 }
 
 /// Switches byte counting on for a connection (needs administrator).

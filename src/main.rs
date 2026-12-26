@@ -128,6 +128,7 @@ const WM_APP_TRAY: u32 = WM_APP + 2;
 const WM_APP_TRAFFIC: u32 = WM_APP + 3;
 const WM_APP_ALERT: u32 = WM_APP + 4;
 const WM_APP_SPEED: u32 = WM_APP + 5; // speed test: redraw
+const WM_APP_QUIT: u32 = WM_APP + 6; // close: Windows lets a normal program send this to an admin copy too
 const TIMER_WATCH: usize = 1;
 const TIMER_ANIM: usize = 2;
 const TIMER_HOVER: usize = 3;
@@ -1415,7 +1416,7 @@ unsafe fn draw_apps(g: &Gfx, x: f32, y: f32, w: f32, a: f32) {
         let bar = (w * amount(app) / most).max(row_h);
         g.fill_round(x, ry + 0.5 * k, bar, row_h - 1.0 * k, 4.0 * k, argb(VPN_INFO_BLUE, 0.16 * a));
         let rate = if exact { apps::usage_text(app) } else { apps::conns_text(app.conns) };
-        let rate_w = g.text_width(&rate, res.small) + 4.0 * k;
+        let rate_w = (g.text_width(&rate, res.small) + 4.0 * k).min(w * 0.64); // the name always keeps some room
         g.text(&app.name, res.small, x + 5.0 * k, ry, w - rate_w - 14.0 * k, row_h, argb(TEXT, a), 0);
         g.text(&rate, res.small, x + w - rate_w - 4.0 * k, ry, rate_w, row_h, argb(MUTED, a), 2);
     }
@@ -2104,6 +2105,9 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 render_if_changed(hwnd); // only when the speeds are on screen, and changed
             }
         }
+        WM_APP_QUIT => {
+            DestroyWindow(hwnd); // a new copy is taking over (or the build wants the exe)
+        }
         WM_APP_SPEED => {
             SetTimer(hwnd, TIMER_ANIM, 15, None); // opens / closes the island if the screen changed
             render(hwnd);
@@ -2249,6 +2253,16 @@ fn main() {
             std::thread::sleep(Duration::from_millis(200));
             _mutex = CreateMutexW(null(), 1, name.as_ptr());
         }
+        // An internal error closes the widget (panic = abort): note what and where first.
+        std::panic::set_hook(Box::new(|info| {
+            let path = std::env::current_exe().unwrap_or_default().with_file_name("pingwidget-crash.txt");
+            let admin = if apps::exact() { "admin" } else { "normal" };
+            let line = format!("{} ({admin}): {info}\n", outage::stamp(outage::now()));
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }));
         SetProcessDPIAware();
         load_config();
         LIGHT.store(want_light(), Relaxed);

@@ -50,7 +50,7 @@ pub struct Event {
 
 pub static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new()); // oldest first
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
@@ -113,7 +113,7 @@ fn local(unix: u64) -> SYSTEMTIME {
     }
 }
 
-fn stamp(unix: u64) -> String {
+pub fn stamp(unix: u64) -> String {
     let t = local(unix);
     format!("{}-{:02}-{:02} {:02}:{:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
 }
