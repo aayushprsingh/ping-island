@@ -1666,7 +1666,7 @@ unsafe fn draw_shield(g: &Gfx, x: f32, cy: f32, mark: ShieldMark, color: u32) {
 }
 /// Kill switch look: (mark, colour) for the shield.
 fn kill_look() -> (ShieldMark, u32) {
-    match *killswitch::STATE.lock().unwrap() {
+    match killswitch::state() {
         killswitch::State::Active | killswitch::State::Kept if killswitch::blocking() => (ShieldMark::Bar, BAD),
         killswitch::State::Active | killswitch::State::Kept => (ShieldMark::Check, VPN_ON),
         killswitch::State::Paused => (ShieldMark::Outline, SLOW),
@@ -1794,7 +1794,7 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     g.fill_round(ks[0], ks[1], ks[2], ks[3], chip_h / 2.0, argb(ks_bg, ks_alpha * a));
     draw_shield(g, ks[0] + chip_h / 2.0 - 4.5 * k, chip_y + chip_h / 2.0, ks_mark, argb(ks_color, a));
     *KILL_ICON.lock().unwrap() = ks;
-    tip(ks, match *killswitch::STATE.lock().unwrap() {
+    tip(ks, match killswitch::state() {
         killswitch::State::Active | killswitch::State::Kept if killswitch::blocking() => "Kill switch is blocking: no VPN, no internet",
         killswitch::State::Active => "Kill switch on: only the VPN goes online",
         killswitch::State::Kept => "Kill switch still on from before the widget closed",
@@ -1821,7 +1821,9 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
     let mut after_x = pad + header_w + 4.0 * k;
     g.text(&header, res.small, pad, chip_y, header_w, chip_h, argb(MUTED, a), 0);
     // Wi-Fi signal: four small bars right after the name.
-    if let Some(dbm) = LAN.lock().unwrap().as_ref().and_then(|l| l.signal) {
+    // (A copy: a lock taken in the `if let` would be held through the whole block.)
+    let lan_now = LAN.lock().unwrap().clone();
+    if let Some(dbm) = lan_now.as_ref().and_then(|l| l.signal) {
         let (bars, _) = lan::signal_bars(dbm);
         let lit = match bars {
             0 | 1 => BAD,
@@ -1840,7 +1842,7 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
         let quality = match bars { 0 | 1 => "weak", 2 => "fair", 3 => "good", _ => "excellent" };
         // "Wi-Fi: good (-64 dBm) · 5 GHz, ch 36 · 721 Mbps", with what Windows tells.
         let mut text = format!("Wi-Fi: {quality} ({dbm} dBm)");
-        if let Some(l) = LAN.lock().unwrap().as_ref() {
+        if let Some(l) = &lan_now {
             if let (Some(band), Some(ch)) = (l.band(), l.channel) {
                 text += &format!(" \u{00B7} {band}, ch {ch}");
             }

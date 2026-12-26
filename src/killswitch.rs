@@ -67,7 +67,7 @@ pub enum State {
     Paused,     // "Allow internet" was clicked: open until the VPN is back
     Kept,       // an earlier copy's block is still in place, and this one isn't administrator
 }
-pub static STATE: Mutex<State> = Mutex::new(State::Off);
+static STATE: Mutex<State> = Mutex::new(State::Off);
 /// "Allow internet" on the alert: lift the block until the VPN is back.
 static PAUSED: AtomicBool = AtomicBool::new(false);
 /// Set to look again at once rather than at the next check.
@@ -77,13 +77,18 @@ static VPN_UP: AtomicBool = AtomicBool::new(false);
 /// The blocked apps' filters are in place.
 static APPS_BLOCKED: AtomicBool = AtomicBool::new(false);
 
+/// What it's doing now, as a copy: matching on the lock itself would hold it, and
+/// blocking() below would then wait for it forever.
+pub fn state() -> State {
+    *STATE.lock().unwrap()
+}
 /// The kill switch is in force (blocking, or ready to block the moment the VPN drops).
 pub fn active() -> bool {
     *STATE.lock().unwrap() == State::Active
 }
 /// The kill switch is keeping the internet out right now: in force with no VPN.
 pub fn blocking() -> bool {
-    matches!(*STATE.lock().unwrap(), State::Active | State::Kept) && !VPN_UP.load(Relaxed)
+    matches!(state(), State::Active | State::Kept) && !VPN_UP.load(Relaxed)
 }
 /// The apps on the blocked list really are blocked now.
 pub fn apps_blocked() -> bool {
@@ -626,7 +631,7 @@ fn running_programs() -> Vec<String> {
 
 /// For settings.
 pub fn status_text() -> &'static str {
-    match *STATE.lock().unwrap() {
+    match state() {
         State::Off => "Off: apps aren't protected",
         State::NeedsAdmin => "Needs admin: switch off and on",
         State::Failed => "Windows refused the block",
