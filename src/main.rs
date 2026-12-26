@@ -159,6 +159,8 @@ struct Config {
     router: String,      // router to ping; empty = the Wi-Fi's gateway
     dns_name: String,    // name looked up to check DNS works
     alert_dns: bool,     // notify when DNS stops / starts working
+    alert_weak: bool,    // notify when the Wi-Fi signal stays weak
+    alert_router: bool,  // notify when the router stops / starts answering
     graph_view: u32,     // island graph: 0 = ping + traffic, 1 = ping, 2 = traffic, 3 = apps (click the graph to switch)
     position: u32,       // where the bar sits: see POSITIONS
     accent: u32,         // index into ACCENTS
@@ -172,7 +174,7 @@ struct Config {
 }
 
 static CONFIG: Mutex<Config> =
-    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, graph_view: 0, position: 0, accent: 0, see_through: 8, theme: 0, speed_single: false, kill_switch: false, tooltips: true, open_click: false, ks_allow: Vec::new() });
+    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, alert_weak: true, alert_router: true, graph_view: 0, position: 0, accent: 0, see_through: 8, theme: 0, speed_single: false, kill_switch: false, tooltips: true, open_click: false, ks_allow: Vec::new() });
 static TRAFFIC: Mutex<VecDeque<(Instant, u64, u64)>> = Mutex::new(VecDeque::new()); // (when, up B/s, down B/s), every second
 static DNS_DOWN: AtomicBool = AtomicBool::new(false); // lookups failing while the ping works
 static PING_THREAD: OnceLock<std::thread::Thread> = OnceLock::new(); // woken early when settings change
@@ -456,6 +458,8 @@ fn load_config() {
                 "router" => cfg.router = v.into(),
                 "dns_name" if !v.is_empty() => cfg.dns_name = v.into(),
                 "alert_dns" => cfg.alert_dns = v == "1",
+                "alert_weak" => cfg.alert_weak = v == "1",
+                "alert_router" => cfg.alert_router = v == "1",
                 "graph_view" => cfg.graph_view = v.parse().unwrap_or(0).min(3),
                 "position" => cfg.position = v.parse().unwrap_or(0).min(POSITIONS.len() as u32 - 1),
                 "accent" => cfg.accent = v.parse().unwrap_or(0).min(ACCENTS.len() as u32 - 1),
@@ -495,10 +499,10 @@ fn apply_config(cfg: Config) {
 
 fn save_config(cfg: &Config) {
     let text = format!(
-        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\ngraph_view={}\nposition={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nkill_switch={}\ntooltips={}\nopen_click={}\nks_allow={}\n",
+        "host={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\nalert_weak={}\nalert_router={}\ngraph_view={}\nposition={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nkill_switch={}\ntooltips={}\nopen_click={}\nks_allow={}\n",
         cfg.host, cfg.interval_s, cfg.warn_ms, cfg.vpn_match, cfg.graph_min, cfg.bar_traffic as u8,
         cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_windows as u8, cfg.router,
-        cfg.dns_name, cfg.alert_dns as u8, cfg.graph_view, cfg.position, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.kill_switch as u8, cfg.tooltips as u8, cfg.open_click as u8, cfg.ks_allow.join("|")
+        cfg.dns_name, cfg.alert_dns as u8, cfg.alert_weak as u8, cfg.alert_router as u8, cfg.graph_view, cfg.position, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.kill_switch as u8, cfg.tooltips as u8, cfg.open_click as u8, cfg.ks_allow.join("|")
     );
     let _ = std::fs::write(config_path(), text);
 }
@@ -786,6 +790,10 @@ fn push_alert(al: Alert) {
 
 const OFFLINE_AFTER: u32 = 3; // failed pings in a row before "Internet is down"
 const SLOW_FOR_S: u64 = 30; // average must stay above "Slow above" this long
+const WEAK_DBM: i32 = -75; // Wi-Fi signal below this is weak (one bar) ...
+const WEAK_OK_DBM: i32 = -70; // ... and counts as fine again from this (so it doesn't flap)
+const WEAK_FOR_S: u64 = 30; // weak this long before the alert
+const ROUTER_DOWN_AFTER: u32 = 3; // missed router pings in a row before "Router isn't answering"
 
 /// Jitter: average difference between back-to-back successful pings over the last `secs` seconds.
 fn jitter_ms(secs: u64) -> Option<i32> {
@@ -870,6 +878,8 @@ fn ping_loop() {
     let (mut fails, mut offline_alerted, mut slow_alerted) = (0u32, false, false);
     let mut offline_noted = false; // in the outage history
     let mut router_pingable = false; // the router has answered since it last ignored us
+    let (mut router_fails, mut router_alerted) = (0u32, false);
+    let (mut weak_since, mut weak_alerted): (Option<Instant>, bool) = (None, false);
     let mut round = 0u32;
     let _ = PING_THREAD.set(std::thread::current());
     loop {
@@ -916,6 +926,42 @@ fn ping_loop() {
             router_ms = -3;
         }
         ROUTER_MS.store(router_ms, Relaxed);
+        // Router down / back: only a router that answered before counts (-1 then means it
+        // stopped; one that never answers is -3). Shown instead of "Internet is down".
+        if router_ms == -1 {
+            router_fails += 1;
+            if router_fails >= ROUTER_DOWN_AFTER && !router_alerted && cfg.alert_router && !killswitch::blocking() {
+                router_alerted = true;
+                let r = router.clone().unwrap_or_default();
+                alert("Router isn't answering".into(), format!("{r} stopped replying. Check the Wi-Fi or router."), BAD);
+            }
+        } else if router_ms >= 0 {
+            router_fails = 0;
+            if router_alerted {
+                router_alerted = false;
+                alert("Router is back".into(), format!("It answers again in {} ms.", router_ms.max(1)), GOOD);
+            }
+        }
+        // Weak Wi-Fi: below WEAK_DBM for WEAK_FOR_S, until it's clearly fine again.
+        let signal = LAN.lock().unwrap().as_ref().and_then(|l| l.signal);
+        match signal {
+            Some(dbm) if dbm < WEAK_DBM => {
+                let since = *weak_since.get_or_insert_with(Instant::now);
+                if since.elapsed().as_secs() >= WEAK_FOR_S && !weak_alerted && cfg.alert_weak {
+                    weak_alerted = true;
+                    alert("Weak Wi-Fi".into(), format!("Signal is {dbm} dBm. Moving closer to the router helps."), SLOW);
+                }
+            }
+            Some(dbm) if dbm >= WEAK_OK_DBM => {
+                weak_since = None;
+                if weak_alerted {
+                    weak_alerted = false;
+                    alert("Wi-Fi is strong again".into(), format!("Signal is {dbm} dBm."), GOOD);
+                }
+            }
+            Some(_) => {} // in between: keep the current state
+            None => (weak_since, weak_alerted) = (None, false), // not on Wi-Fi
+        }
         // Internet down / back.
         if ms < 0 {
             fails += 1;
@@ -929,7 +975,7 @@ fn ping_loop() {
                 let ago = (fails - 1) as u64 * cfg.interval_s.max(1) as u64; // since the first failed ping
                 outage::begin(outage::Kind::Offline, why, ago);
             }
-            if fails >= OFFLINE_AFTER && !offline_alerted && cfg.alert_offline && !speedtest::busy_within(5) && !killswitch::blocking() {
+            if fails >= OFFLINE_AFTER && !offline_alerted && !router_alerted && cfg.alert_offline && !speedtest::busy_within(5) && !killswitch::blocking() {
                 let text = match router_ms {
                     r if r >= 0 => "Your router answers, so it's the internet provider or VPN.".to_string(),
                     -1 => "Your router isn't answering either. Check the Wi-Fi or router.".to_string(),
