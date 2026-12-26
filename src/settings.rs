@@ -400,7 +400,7 @@ unsafe fn draw(g: &Gfx) {
     g.stroke_round(24.0 * k, 34.0 * k, 34.0 * k, 14.0 * k, 7.0 * k, argb(0xFFFFFF, 0.18));
     circle(g, 51.0 * k, 41.0 * k, 3.0 * k, argb(GOOD, 1.0));
     g.text("Ping Widget", f.head, 70.0 * k, 22.0 * k, 150.0 * k, 22.0 * k, argb(TEXT, 1.0), 0);
-    g.text("Settings", f.desc, 70.0 * k, 43.0 * k, 150.0 * k, 18.0 * k, argb(MUTED, 1.0), 0);
+    g.text(concat!("Version ", env!("CARGO_PKG_VERSION")), f.desc, 70.0 * k, 43.0 * k, 150.0 * k, 18.0 * k, argb(MUTED, 1.0), 0);
 
     // Tabs.
     for (i, p) in PAGES.iter().enumerate() {

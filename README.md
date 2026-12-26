@@ -1,0 +1,64 @@
+# Ping Widget
+
+A small Windows widget that sits above the taskbar clock and shows your ping and whether your VPN is connected. Point at it and it opens into a larger panel with a graph, your VPN location and your speeds.
+
+It is written in Rust with plain Win32 calls. It is one small exe with no installer.
+
+## What it does
+
+**Bar and panel**
+- Ping in green, amber or red, with VPN state and optional upload / download speeds
+- Graphs for ping, traffic, apps and the last 24 hours (click the graph to switch)
+- Up to three servers (click the ping to switch)
+- Choice of position, screen (or follow the mouse), colours, and light or dark
+
+**Alerts**
+- Internet down, VPN dropped, websites not loading, slow connection, router down, weak Wi-Fi
+- Daily and weekly summaries
+
+**Finding problems**
+- "Where is it slow?" checks the router, VPN or provider, internet and DNS, and says which one is the problem
+- Outage history, with the cause noted automatically
+- Speed test with ping under load, jitter and packet loss
+- Comparison of the VPN locations you use, per protocol and network
+- A report as a .csv file, for example for your internet provider
+
+**VPN**
+- Kill switch: blocks internet access when the VPN is off, with a list of allowed apps
+- A list of apps that are always blocked
+- A watch for apps that go around the VPN
+
+## Using it
+
+Run `pingwidget.exe`. Point at the bar to open the panel, and double-click to keep it open. Right-click it, or its icon in the taskbar's hidden icons, for the settings.
+
+Some parts need administrator rights: the kill switch, blocked apps and exact usage per app. The widget asks Windows for them when you turn those on.
+
+The kill switch is off by default. Try it at a moment when losing your connection doesn't matter.
+
+## Building
+
+You need [Rust](https://rustup.rs). The toolchain file picks the GNU version, so Visual Studio isn't needed.
+
+```
+cargo build --release
+```
+
+The result is `target\release\pingwidget.exe`. Run the tests with `cargo test`.
+
+It is made for Windows 11.
+
+## What it sends
+
+There is no account, no tracking and no server of its own. It contacts:
+
+- the servers you choose to ping (8.8.8.8 by default) and your router
+- your DNS server, to check that website names work (google.com by default)
+- `ipinfo.io`, to show the VPN's location, only while a VPN is connected
+- `speed.cloudflare.com`, only when you start a speed test
+
+Settings and history are kept in small files next to the exe. They can contain your Wi-Fi name, so check them before sharing.
+
+## Versions
+
+See [CHANGELOG.md](CHANGELOG.md). The version is shown at the top left of the settings window.

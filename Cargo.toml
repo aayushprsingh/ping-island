@@ -1,7 +1,8 @@
 [package]
 name = "pingwidget"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
+description = "A small Windows widget that shows your ping and VPN state above the clock"
 
 [dependencies.windows-sys]
 version = "0.59"

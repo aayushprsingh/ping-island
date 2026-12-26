@@ -1,8 +1,6 @@
 /target/
 *.ini
 
-/pingwidget-speed.txt
-/pingwidget-outages.txt
-/pingwidget-crash.txt
-/pingwidget-leaks.txt
-/pingwidget-block.txt
+# settings and history the widget writes
+pingwidget*.txt
+ping-report-*.csv
