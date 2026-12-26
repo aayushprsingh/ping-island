@@ -20,7 +20,8 @@ use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVe
 use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
 
-const SHOW: usize = 3; // apps listed
+const KEEP: usize = 30; // apps kept in the list (the island scrolls through them, 3 at a time)
+const SUMMARY: usize = 3; // apps named on the settings card
 const ESTABLISHED: u32 = 5;
 const SYSTEM: &str = "Windows services"; // processes Windows won't name for us
 const LOOK_MS: u64 = 1000; // exact mode: how often while someone is looking ...
@@ -130,7 +131,7 @@ pub fn apps_loop() {
             list.sort_by(|a, b| {
                 (b.down_bps + b.up_bps).cmp(&(a.down_bps + a.up_bps)).then((b.total_down + b.total_up).cmp(&(a.total_down + a.total_up)))
             });
-            list.truncate(SHOW);
+            list.truncate(KEEP);
             *TOP.lock().unwrap() = Some(list);
         } else {
             for c in &conns {
@@ -139,7 +140,7 @@ pub fn apps_loop() {
             let mut list: Vec<App> = apps.into_values().collect();
             // Most connections first; the unnamed system services last (they're always there).
             list.sort_by(|a, b| (a.name == SYSTEM).cmp(&(b.name == SYSTEM)).then(b.conns.cmp(&a.conns)).then(a.name.cmp(&b.name)));
-            list.truncate(SHOW);
+            list.truncate(KEEP);
             *TOP.lock().unwrap() = Some(list);
         }
         let wait = if !exact() { 2000 } else if looking { LOOK_MS } else { WATCH_MS };
@@ -309,7 +310,7 @@ pub fn summary() -> String {
         Some(list) if list.is_empty() => {
             if exact() { "No app has used the internet yet".into() } else { "No app is online right now".into() }
         }
-        Some(list) if exact() => list.iter().map(|a| format!("{}  {}", a.name, usage_text(a))).collect::<Vec<_>>().join("   |   "),
-        Some(list) => list.iter().map(|a| format!("{} ({})", a.name, a.conns)).collect::<Vec<_>>().join("  \u{00B7}  "),
+        Some(list) if exact() => list.iter().take(SUMMARY).map(|a| format!("{}  {}", a.name, usage_text(a))).collect::<Vec<_>>().join("   |   "),
+        Some(list) => list.iter().take(SUMMARY).map(|a| format!("{} ({})", a.name, a.conns)).collect::<Vec<_>>().join("  \u{00B7}  "),
     }
 }

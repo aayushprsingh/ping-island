@@ -229,6 +229,8 @@ static MOUSE: Mutex<(f32, f32)> = Mutex::new((-1.0, -1.0)); // pointer in the wi
 static SPEED_ICON: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // where the gauge icon was drawn: x, y, w, h
 static SPEED_BUTTON: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // Start / Stop / Cancel
 static SPEED_CLOSE: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // Cancel next to Start (before a test)
+static APPS_SCROLL: AtomicU32 = AtomicU32::new(0); // first app shown in the island's apps view (mouse wheel)
+const APPS_ROWS: usize = 3; // apps shown at once
 static SPEED_MODES: Mutex<[[f32; 4]; 2]> = Mutex::new([[0.0; 4]; 2]); // Multi / Single (before a test)
 static HOT: AtomicU32 = AtomicU32::new(0); // which of those the pointer is on (to redraw on change)
 
@@ -1411,8 +1413,22 @@ unsafe fn draw_apps(g: &Gfx, x: f32, y: f32, w: f32, a: f32) {
         }
     };
     let most = list.iter().map(amount).fold(1.0f32, f32::max);
-    for (i, app) in list.iter().enumerate() {
-        let ry = y + i as f32 * (row_h + 4.0 * k);
+    // Three at a time; the mouse wheel scrolls (kept in range as the list changes).
+    let max_first = list.len().saturating_sub(APPS_ROWS);
+    let first = (APPS_SCROLL.load(Relaxed) as usize).min(max_first);
+    APPS_SCROLL.store(first as u32, Relaxed);
+    let gap = 4.0 * k;
+    if list.len() > APPS_ROWS {
+        // Scroll bar just right of the rows: where the three shown sit in the whole list.
+        let track_h = APPS_ROWS as f32 * (row_h + gap) - gap;
+        let (tx, tw) = (x + w + 5.0 * k, 2.0 * k);
+        let thumb_h = (track_h * APPS_ROWS as f32 / list.len() as f32).max(6.0 * k);
+        let thumb_y = y + (track_h - thumb_h) * first as f32 / max_first as f32;
+        g.fill_round(tx, y, tw, track_h, tw / 2.0, argb(0xFFFFFF, 0.08 * a));
+        g.fill_round(tx, thumb_y, tw, thumb_h, tw / 2.0, argb(0xFFFFFF, 0.35 * a));
+    }
+    for (i, app) in list.iter().skip(first).take(APPS_ROWS).enumerate() {
+        let ry = y + i as f32 * (row_h + gap);
         let bar = (w * amount(app) / most).max(row_h);
         g.fill_round(x, ry + 0.5 * k, bar, row_h - 1.0 * k, 4.0 * k, argb(VPN_INFO_BLUE, 0.16 * a));
         let rate = if exact { apps::usage_text(app) } else { apps::conns_text(app.conns) };
@@ -2105,6 +2121,21 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 render_if_changed(hwnd); // only when the speeds are on screen, and changed
             }
         }
+        WM_MOUSEWHEEL => {
+            // Wheel positions are screen coordinates.
+            let mut pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+            ScreenToClient(hwnd, &mut pt);
+            let k = scale();
+            let over_graph = pt.y as f32 >= (GRAPH_LABEL_Y - 2.0) * k && pt.y as f32 <= (GRAPH_Y + GRAPH_H + 2.0) * k;
+            let open = f32::from_bits(ANIM.load(Relaxed)) >= 0.99;
+            if open && over_graph && !speedtest::screen() && !alert_on() && CONFIG.lock().unwrap().graph_view == 3 {
+                let notches = ((wp >> 16) & 0xFFFF) as i16 as i32 / 120; // + away from you = up the list
+                let step = if notches == 0 { if ((wp >> 16) & 0xFFFF) as i16 > 0 { 1 } else { -1 } } else { notches };
+                let first = (APPS_SCROLL.load(Relaxed) as i32 - step).max(0);
+                APPS_SCROLL.store(first as u32, Relaxed); // the top end is kept in range when drawn
+                render(hwnd);
+            }
+        }
         WM_APP_QUIT => {
             DestroyWindow(hwnd); // a new copy is taking over (or the build wants the exe)
         }
@@ -2293,6 +2324,8 @@ fn main() {
             null(),
         );
         MAIN_HWND.store(hwnd as isize, Relaxed);
+        // As administrator, Windows drops messages from normal programs: let the close one through.
+        ChangeWindowMessageFilterEx(hwnd, WM_APP_QUIT, MSGFLT_ALLOW, null_mut());
         render(hwnd);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         add_tray(hwnd);
