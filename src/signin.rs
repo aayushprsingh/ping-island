@@ -41,7 +41,7 @@ pub fn set(on: bool) -> bool {
 /// Runs this exe as administrator for one small job (Windows asks first) and waits
 /// for it. True if it was allowed and worked.
 pub fn helper(job: &str) -> bool {
-    run("runas", &this_exe(), job) == Some(0)
+    run("runas", &this_exe(), &format!("{job} {}", files::arg())) == Some(0)
 }
 
 /// Started as such a helper: do the job. None = a normal start.

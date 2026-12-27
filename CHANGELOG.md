@@ -1,6 +1,10 @@
 # Changelog
 
-Versions are numbered MAJOR.MINOR.PATCH: PATCH for fixes, MINOR for new features, MAJOR for big changes.
+Versions are numbered MAJOR.MINOR.PATCH: PATCH for fixes and small features, MINOR for big features, MAJOR for a new generation of the app.
+
+## 1.0.1 (2026-12-27)
+
+- Settings and history are kept in your user folder (`%LOCALAPPDATA%\Ping Island`) instead of next to the exe, so replacing or moving the app no longer loses them. Those from 1.0.0 are moved over on the first start.
 
 ## 1.0.0 (2026-12-26)
 

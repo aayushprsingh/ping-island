@@ -235,8 +235,8 @@ pub fn restart_as_admin() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     // Settings was open: the new copy opens it again on the same tab.
     let args = match settings::open_page() {
-        Some(page) => format!("--restarted --page={page}"),
-        None => "--restarted".into(),
+        Some(page) => format!("--restarted --page={page} {}", files::arg()),
+        None => format!("--restarted {}", files::arg()),
     };
     let ok = unsafe {
         ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide(&exe.display().to_string()).as_ptr(), wide(&args).as_ptr(), null(), SW_SHOWNORMAL)

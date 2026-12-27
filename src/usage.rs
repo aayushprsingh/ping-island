@@ -78,7 +78,7 @@ fn today() -> (u16, u16, u16) {
 }
 
 fn path() -> std::path::PathBuf {
-    config_path().with_file_name("pingisland-usage.ini")
+    files::path("pingisland-usage.ini")
 }
 
 /// Starts a new day / month when the date has moved on.

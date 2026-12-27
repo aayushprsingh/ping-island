@@ -1,6 +1,6 @@
 // What the widget has seen of the VPN: how long it was connected, and how good each
 // location was (ping, lost pings, speed tests), to compare them. Only listens in on the
-// pings and speed tests that happen anyway. Kept in pingisland-vpn.txt next to the exe.
+// pings and speed tests that happen anyway. Kept in pingisland-vpn.txt.
 
 use super::*;
 
@@ -252,7 +252,7 @@ pub fn rows() -> Vec<[String; 9]> {
 
 // ---- File ----
 fn path() -> std::path::PathBuf {
-    config_path().with_file_name("pingisland-vpn.txt")
+    files::path("pingisland-vpn.txt")
 }
 
 pub fn save() {

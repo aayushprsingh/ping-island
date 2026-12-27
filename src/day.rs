@@ -1,6 +1,6 @@
 // The last week of pings to the main server, in five-minute slots: the island's
 // 24-hour graph, the cards in settings, the weekly summary and the report come from here. Kept in
-// pingisland-day.txt next to the exe, so it survives restarts.
+// pingisland-day.txt, so it survives restarts.
 
 use super::*;
 
@@ -49,7 +49,7 @@ impl Sum {
 }
 
 fn path() -> std::path::PathBuf {
-    config_path().with_file_name("pingisland-day.txt")
+    files::path("pingisland-day.txt")
 }
 
 pub fn load() {

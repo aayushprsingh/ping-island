@@ -208,7 +208,7 @@ pub fn nearby(ip: &IpAddr) -> bool {
 }
 
 fn path() -> std::path::PathBuf {
-    std::env::current_exe().unwrap_or_default().with_file_name("pingisland-leaks.txt")
+    files::path("pingisland-leaks.txt")
 }
 
 /// Opens the full log (in Notepad, or whatever opens .txt files).
