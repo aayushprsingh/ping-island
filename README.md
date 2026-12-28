@@ -6,6 +6,8 @@ A small Windows widget that sits above the taskbar clock and shows your ping and
 
 It is written in Rust with plain Win32 calls. It is one small exe with no installer.
 
+![The bar when the connection is good, slow and down, the bar with speeds, and the open panel](assets/screenshots/overview.png)
+
 ## What it does
 
 **Bar and panel**
@@ -14,9 +16,13 @@ It is written in Rust with plain Win32 calls. It is one small exe with no instal
 - Up to three servers (click the ping to switch)
 - Choice of position, screen (or follow the mouse), colours, and light or dark
 
+![Panel views: usage per app, the last 24 hours, a speed test, and the light theme](assets/screenshots/views.png)
+
 **Alerts**
 - Internet down, VPN dropped, websites not loading, slow connection, router down, weak Wi-Fi
 - Daily and weekly summaries
+
+![Two alerts: the kill switch blocking the internet, and the internet being back](assets/screenshots/alerts.png)
 
 **Finding problems**
 - "Where is it slow?" checks the router, VPN or provider, internet and DNS, and says which one is the problem
@@ -25,10 +31,17 @@ It is written in Rust with plain Win32 calls. It is one small exe with no instal
 - Comparison of the VPN locations you use, per protocol and network
 - A report as a .csv file, for example for your internet provider
 
+<p>
+  <img src="assets/screenshots/settings-problems.png" width="49%" alt="Settings: a check that says the internet provider is the slow part">
+  <img src="assets/screenshots/settings-locations.png" width="49%" alt="Settings: VPN locations compared by ping, loss and speed">
+</p>
+
 **VPN**
 - Kill switch: blocks internet access when the VPN is off, with a list of allowed apps. Works with any VPN that adds a network adapter to Windows (nearly all do; browser extensions and proxies don't)
 - A list of apps that are always blocked
 - A watch for apps that go around the VPN
+
+*The networks, addresses and numbers in the pictures are made up.*
 
 ## Using it
 
