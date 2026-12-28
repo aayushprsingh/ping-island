@@ -1,7 +1,7 @@
 // Outage history: each time the internet goes down, the VPN drops, website
 // names stop resolving (DNS) or the connection stays slow, with when it started,
 // when it ended and what the widget could tell about it. Kept in
-// pingisland-outages.txt next to the exe, readable as it is (for a complaint to
+// pingisland-outages.txt, readable as it is (for a complaint to
 // the internet provider, say); the settings Outages tab shows the latest.
 
 use super::*;
@@ -185,7 +185,7 @@ pub fn summary() -> (String, String) {
 
 // ---- File ----
 fn path() -> std::path::PathBuf {
-    std::env::current_exe().unwrap_or_default().with_file_name("pingisland-outages.txt")
+    files::path("pingisland-outages.txt")
 }
 
 /// Opens the full log (in Notepad, or whatever opens .txt files).
@@ -239,7 +239,7 @@ pub fn load() {
     let mut list = list;
     // Still open means the widget was stopped without closing (killed, crash, power cut).
     // The data-usage file is saved every minute, so its time is about when that was.
-    let last_alive = std::fs::metadata(std::env::current_exe().unwrap_or_default().with_file_name("pingisland-usage.ini"))
+    let last_alive = std::fs::metadata(files::path("pingisland-usage.ini"))
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())

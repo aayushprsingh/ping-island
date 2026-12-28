@@ -7,6 +7,7 @@
 mod apps;
 mod check;
 mod day;
+mod files;
 mod killswitch;
 mod lan;
 mod leak;
@@ -488,9 +489,9 @@ fn vpn_color() -> u32 {
     }
 }
 
-// ---- Config file (pingisland.ini next to the exe) ----
+// ---- Config file (pingisland.ini, see files.rs) ----
 fn config_path() -> std::path::PathBuf {
-    std::env::current_exe().unwrap_or_default().with_file_name("pingisland.ini")
+    files::path("pingisland.ini")
 }
 
 fn load_config() {
@@ -2866,9 +2867,10 @@ fn main() {
             std::thread::sleep(Duration::from_millis(200));
             _mutex = CreateMutexW(null(), 1, name.as_ptr());
         }
+        files::bring_over();
         // An internal error closes the widget (panic = abort): note what and where first.
         std::panic::set_hook(Box::new(|info| {
-            let path = std::env::current_exe().unwrap_or_default().with_file_name("pingisland-crash.txt");
+            let path = files::path("pingisland-crash.txt");
             let admin = if apps::exact() { "admin" } else { "normal" };
             let line = format!("{} ({admin}): {info}\n", outage::stamp(outage::now()));
             use std::io::Write as _;

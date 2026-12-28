@@ -21,8 +21,8 @@
 //
 // "Keep blocking if it closes" (off unless chosen) uses filters that stay instead.
 // They are never marked persistent, so restarting the PC always clears them. The
-// next copy running as administrator takes them over, or removes them. A note next
-// to the exe (pingisland-block.txt) says they're there, for copies that can't look.
+// next copy running as administrator takes them over, or removes them. A note
+// (pingisland-block.txt) says they're there, for copies that can't look.
 //
 // Needs administrator.
 
@@ -158,7 +158,7 @@ pub fn set(on: bool) {
 
 // ---- The block that stays when the widget closes ----
 fn note_path() -> std::path::PathBuf {
-    std::env::current_exe().unwrap_or_default().with_file_name("pingisland-block.txt")
+    files::path("pingisland-block.txt")
 }
 /// When the PC started (seconds since 1970).
 fn boot_time() -> u64 {
@@ -645,7 +645,7 @@ struct Known {
 
 impl Known {
     fn path() -> std::path::PathBuf {
-        config_path().with_file_name("pingisland-known-vpn.txt")
+        files::path("pingisland-known-vpn.txt")
     }
     fn load() -> Known {
         Known::parse(&std::fs::read_to_string(Known::path()).unwrap_or_default())

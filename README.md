@@ -59,7 +59,13 @@ There is no account, no tracking and no server of its own. It contacts:
 - `ipinfo.io`, to show the VPN's location, only while a VPN is connected
 - `speed.cloudflare.com`, only when you start a speed test
 
-Settings and history are kept in small files next to the exe. They can contain your Wi-Fi name, so check them before sharing.
+Settings and history are kept in small files in `%LOCALAPPDATA%\Ping Island` (paste that into File Explorer to open it). They can contain your Wi-Fi name, so check them before sharing.
+
+## Updating and removing
+
+To update, exit the app and replace `pingisland.exe` with the new one. Settings and history stay. When you update from 1.0.0, put the new exe in the same folder as the old one, so it finds them and moves them over.
+
+To remove the app, switch off "Start with Windows" and "Start as admin at sign-in" in the settings, exit it, and delete the exe and the `%LOCALAPPDATA%\Ping Island` folder.
 
 ## Versions
 
