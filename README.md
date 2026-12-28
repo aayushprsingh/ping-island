@@ -86,3 +86,11 @@ To remove the app, switch off "Start with Windows" and "Start as admin at sign-i
 ## Versions
 
 See [CHANGELOG.md](CHANGELOG.md). The version is shown at the top left of the settings window.
+
+## License
+
+Copyright (C) 2026 Afra Gerami
+
+Ping Island is free software under the [GNU General Public License, version 3](LICENSE). You can use, change and share it. If you pass on a copy, changed or not, free or paid, it has to stay under the same license and come with its source code. There is no warranty.
+
+The license does not give trademark rights to the name "Ping Island" or its logo (section 7e). If you publish your own version, please give it a different name and icon.
