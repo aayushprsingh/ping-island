@@ -2,6 +2,10 @@
 
 Versions are numbered MAJOR.MINOR.PATCH: PATCH for fixes and small features, MINOR for big features, MAJOR for a new generation of the app.
 
+## 1.0.2 (2026-12-28)
+
+- Check for updates: a card tells you when a new version is out, with a button that opens its page. Off by default; switch it on under Bar in the settings, or check by hand there.
+
 ## 1.0.1 (2026-12-27)
 
 - Settings and history are kept in your user folder (`%LOCALAPPDATA%\Ping Island`) instead of next to the exe, so replacing or moving the app no longer loses them. Those from 1.0.0 are moved over on the first start.

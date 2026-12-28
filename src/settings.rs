@@ -50,7 +50,7 @@ struct Page {
 
 const PAGES: &[Page] = &[
     Page { name: "Ping", icon: 0xE701, color: GOOD, subtitle: "What to ping and when it counts as slow" },
-    Page { name: "Bar", icon: 0xE7C4, color: 0xB48CFF, subtitle: "The small bar, where it sits and when it starts" },
+    Page { name: "Bar", icon: 0xE7C4, color: 0xB48CFF, subtitle: "The small bar, starting with Windows, and updates" },
     Page { name: "VPN", icon: 0xE72E, color: 0x6FA8FF, subtitle: "How the VPN is found" },
     Page { name: "Alerts", icon: 0xEA8F, color: SLOW, subtitle: "Pop up from the bar when something goes wrong" },
     Page { name: "Data", icon: 0xE896, color: 0x6FA8FF, subtitle: "Data used over Wi-Fi and Ethernet" },
@@ -99,6 +99,9 @@ const ROWS: &[Row] = &[
     Row { page: 1, title: "Tooltips", desc: "Describe items you point at", ctl: Ctl::Toggle(8) },
     Row { page: 1, title: "Upload and download", desc: "Show the speeds in the bar", ctl: Ctl::Toggle(0) },
     Row { page: 1, title: "Start with Windows", desc: "Opens when you sign in", ctl: Ctl::Toggle(6) },
+    Row { page: 1, title: "Check for updates", desc: "Asks GitHub once a day", ctl: Ctl::Toggle(16) },
+    Row { page: 1, title: concat!("Version ", env!("CARGO_PKG_VERSION")), desc: "", ctl: Ctl::Button("Check updates") },
+    Row { page: 1, title: "", desc: "", ctl: Ctl::Button("See update") }, // instead, once there is one
     Row { page: 3, title: "VPN dropped", desc: "Drops, and reconnects", ctl: Ctl::Toggle(1) },
     Row { page: 3, title: "Internet down", desc: "Offline, and back online", ctl: Ctl::Toggle(2) },
     Row { page: 3, title: "Websites not loading", desc: "DNS fails, and works again", ctl: Ctl::Toggle(5) },
@@ -238,14 +241,14 @@ struct State {
     view: (f32, f32),  // size of the window's inside (logical pixels)
     scroll: f32,       // how far the cards are scrolled down  // slider being dragged
     value: [u32; 4],
-    toggles: [bool; 16],
+    toggles: [bool; 17],
     edits: [HWND; 6],
     choice: [u32; CHOICES],
 }
 
 thread_local! {
     static ST: RefCell<State> = const {
-        RefCell::new(State { page: 0, hover: None, drag: None, grab: None, view: (WIN_W, WIN_H), scroll: 0.0, value: [2, 150, 2, 8], toggles: [false; 16], edits: [null_mut(); 6], choice: [0; CHOICES] })
+        RefCell::new(State { page: 0, hover: None, drag: None, grab: None, view: (WIN_W, WIN_H), scroll: 0.0, value: [2, 150, 2, 8], toggles: [false; 17], edits: [null_mut(); 6], choice: [0; CHOICES] })
     };
 }
 
@@ -391,6 +394,8 @@ fn shown(r: &Row) -> bool {
         Ctl::Info(i @ 11..=14) => outage::EVENTS.lock().unwrap().len() > i - 11,
         Ctl::Info(16) => apps::exact(),                 // on: say so ...
         Ctl::Chart => speedtest::RESULTS.lock().unwrap().len() >= 2, // a chart needs two results
+        Ctl::Button("Check updates") => update::newer().is_none(),
+        Ctl::Button("See update") => update::newer().is_some(),
         Ctl::Button("Turn on") => !apps::exact(),       // ... off: the button to turn it on
         Ctl::App(n) => n < CONFIG.lock().unwrap().ks_allow.len(),
         Ctl::Info(20..=24) => check::done(),
@@ -507,6 +512,7 @@ unsafe fn draw(g: &Gfx) {
             Ctl::Info(i) => info_text(i),
             Ctl::Chart | Ctl::Day => String::new(),
             Ctl::Button("Check now") => check::hint(),
+            Ctl::Button("Check updates" | "See update") => update::status(),
             Ctl::Text(2) => router_hint(),
             Ctl::Toggle(7) => killswitch::status_text().to_string(),
             Ctl::App(n) => allowed(n),
@@ -528,6 +534,7 @@ unsafe fn draw(g: &Gfx) {
                 format!("Last {} tests  \u{00B7}  top {} Mbps", r.len(), speedtest::mbps(top))
             }
             Ctl::Day => day::title(),
+            Ctl::Button("See update") => format!("Version {} is out", update::newer().unwrap_or_default()),
             Ctl::App(n) => apps::display_name(&allowed(n)),
             Ctl::Blocked(n) => apps::display_name(&blocked(n)),
             _ => row.title.to_string(),
@@ -988,6 +995,14 @@ fn press(label: &str) {
         unsafe { refresh() };
         return;
     }
+    if label == "Check updates" {
+        update::check_now();
+        return;
+    }
+    if label == "See update" {
+        update::open_page();
+        return;
+    }
     if label == "Save file" {
         unsafe { report::save() };
         return;
@@ -1093,6 +1108,7 @@ unsafe fn apply(hwnd: HWND) {
     cfg.ks_keep = toggles[12];
     cfg.alert_weekly = toggles[14];
     cfg.auto_check = toggles[15];
+    cfg.check_updates = toggles[16];
     if toggles[6] != autostart_on() {
         set_autostart(toggles[6]); // kept in Windows' startup list, not in the ini
     }
@@ -1434,7 +1450,7 @@ pub unsafe fn open() {
         s.hover = None;
         s.drag = None;
         s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min), snap(3, cfg.see_through)];
-        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch, cfg.tooltips, cfg.alert_weak, cfg.alert_router, cfg.alert_daily, cfg.ks_keep, signin::on(), cfg.alert_weekly, cfg.auto_check];
+        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch, cfg.tooltips, cfg.alert_weak, cfg.alert_router, cfg.alert_daily, cfg.ks_keep, signin::on(), cfg.alert_weekly, cfg.auto_check, cfg.check_updates];
         s.choice = [cfg.position, cfg.accent, cfg.theme, cfg.open_click as u32, screen_choice(cfg.screen)];
     });
 
