@@ -1931,10 +1931,12 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
         killswitch::State::Off => "Kill switch off \u{00B7} click to turn on",
     });
     let chip_w = chip_w + chip_h + 5.0 * k; // the header makes room for both
-    let header = match LAN.lock().unwrap().clone() {
-        Some(l) if !l.name.is_empty() => format!("{}  \u{00B7}  {}", l.kind, l.name),
-        Some(l) => l.kind.to_string(),
-        None => "No network".to_string(),
+    // (A copy: a lock taken in the `match` would be held through the whole block.)
+    let lan_now = LAN.lock().unwrap().clone();
+    let (header, name) = match &lan_now {
+        Some(l) if !l.name.is_empty() => (format!("{}  \u{00B7}  {}", l.kind, l.name), l.name.clone()),
+        Some(l) => (l.kind.to_string(), l.kind.to_string()),
+        None => ("No network".to_string(), "No network".to_string()),
     };
     let (router_text, router_color) = match ROUTER_MS.load(Relaxed) {
         -2 => (String::new(), MUTED),
@@ -1942,14 +1944,28 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
         -1 => ("router \u{2715}".to_string(), BAD),
         ms => (format!("router {} ms", ms.max(1)), MUTED),
     };
-    let router_w = if router_text.is_empty() { 0.0 } else { g.text_width(&router_text, res.small) + 4.0 * k };
-    let header_room = inner - chip_w - 8.0 * k - 26.0 * k - router_w - 8.0 * k;
-    let header_w = (g.text_width(&header, res.small) + 4.0 * k).min(header_room);
+    // When it gets tight, the network's name matters most: "Wi-Fi" goes first (the signal bars
+    // say it too), then "router" before its ping. Only then is the name cut.
+    let width = |t: &str| if t.is_empty() { 0.0 } else { g.text_width(t, res.small) + 4.0 * k };
+    let signal_w = if lan_now.as_ref().is_some_and(|l| l.signal.is_some()) { 26.0 * k } else { 0.0 };
+    let room = inner - chip_w - 16.0 * k - signal_w;
+    let short_router = match ROUTER_MS.load(Relaxed) {
+        -3 => String::new(),        // nothing to tell
+        -1 => router_text.clone(), // a problem: keep the word
+        _ => router_text.trim_start_matches("router ").to_string(),
+    };
+    let (shown, router_text) = [(&header, &router_text), (&name, &router_text), (&name, &short_router)]
+        .into_iter()
+        .find(|(n, r)| width(n) + width(r) <= room)
+        .unwrap_or((&name, &short_router));
+    let router_w = width(router_text);
+    let header_w = width(shown).min(room - router_w);
     let mut after_x = pad + header_w + 4.0 * k;
-    g.text(&header, res.small, pad, chip_y, header_w, chip_h, argb(MUTED, a), 0);
+    g.text(shown, res.small, pad, chip_y, header_w, chip_h, argb(MUTED, a), 0);
+    if *shown != header || header_w < width(shown) {
+        tip([pad, chip_y, header_w, chip_h], header.clone());
+    }
     // Wi-Fi signal: four small bars right after the name.
-    // (A copy: a lock taken in the `if let` would be held through the whole block.)
-    let lan_now = LAN.lock().unwrap().clone();
     if let Some(dbm) = lan_now.as_ref().and_then(|l| l.signal) {
         let (bars, _) = lan::signal_bars(dbm);
         let lit = match bars {
@@ -1980,7 +1996,7 @@ unsafe fn draw_island(g: &Gfx, w: f32, st: &Status, a: f32) {
         tip([x0 - 2.0 * k, chip_y, 4.0 * (bw + gap) + 3.0 * k, chip_h], text);
     }
     if !router_text.is_empty() {
-        g.text(&router_text, res.small, after_x + 4.0 * k, chip_y, router_w, chip_h, argb(router_color, a), 0);
+        g.text(router_text, res.small, after_x + 4.0 * k, chip_y, router_w, chip_h, argb(router_color, a), 0);
         tip([after_x + 4.0 * k, chip_y, router_w, chip_h], match ROUTER_MS.load(Relaxed) {
             -3 => "Your router doesn't answer pings",
             -1 => "Your router isn't answering",
