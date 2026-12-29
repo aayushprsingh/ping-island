@@ -2,6 +2,10 @@
 
 Versions are numbered MAJOR.MINOR.PATCH: PATCH for fixes and small features, MINOR for big features, MAJOR for a new generation of the app.
 
+## 1.0.4 (2026-12-29)
+
+- The router's ping is no longer in the panel by default. To have it back, switch on "Router ping" under Ping in the settings. The router is still checked for alerts and for "Where is it slow?".
+
 ## 1.0.3 (2026-12-29)
 
 - The Wi-Fi name in the panel is no longer cut off after a letter or two when the router's ping is shown beside it. If a long name still doesn't fit, point at it to see all of it.

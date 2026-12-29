@@ -89,6 +89,7 @@ const ROWS: &[Row] = &[
     Row { page: 0, title: "Second server", desc: "Click the ping to switch", ctl: Ctl::Text(4) },
     Row { page: 0, title: "Third server", desc: "Empty if not needed", ctl: Ctl::Text(5) },
     Row { page: 0, title: "Router", desc: "Empty finds it automatically", ctl: Ctl::Text(2) },
+    Row { page: 0, title: "Router ping", desc: "Show it in the island", ctl: Ctl::Toggle(17) },
     Row { page: 0, title: "DNS test name", desc: "Checks that websites load", ctl: Ctl::Text(3) },
     Row { page: 0, title: "Check every", desc: "How often a ping is sent", ctl: Ctl::Slider(0) },
     Row { page: 0, title: "Slow above", desc: "Slower pings turn the dot amber", ctl: Ctl::Slider(1) },
@@ -241,14 +242,14 @@ struct State {
     view: (f32, f32),  // size of the window's inside (logical pixels)
     scroll: f32,       // how far the cards are scrolled down  // slider being dragged
     value: [u32; 4],
-    toggles: [bool; 17],
+    toggles: [bool; 18],
     edits: [HWND; 6],
     choice: [u32; CHOICES],
 }
 
 thread_local! {
     static ST: RefCell<State> = const {
-        RefCell::new(State { page: 0, hover: None, drag: None, grab: None, view: (WIN_W, WIN_H), scroll: 0.0, value: [2, 150, 2, 8], toggles: [false; 17], edits: [null_mut(); 6], choice: [0; CHOICES] })
+        RefCell::new(State { page: 0, hover: None, drag: None, grab: None, view: (WIN_W, WIN_H), scroll: 0.0, value: [2, 150, 2, 8], toggles: [false; 18], edits: [null_mut(); 6], choice: [0; CHOICES] })
     };
 }
 
@@ -1109,6 +1110,7 @@ unsafe fn apply(hwnd: HWND) {
     cfg.alert_weekly = toggles[14];
     cfg.auto_check = toggles[15];
     cfg.check_updates = toggles[16];
+    cfg.show_router = toggles[17];
     if toggles[6] != autostart_on() {
         set_autostart(toggles[6]); // kept in Windows' startup list, not in the ini
     }
@@ -1450,7 +1452,7 @@ pub unsafe fn open() {
         s.hover = None;
         s.drag = None;
         s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min), snap(3, cfg.see_through)];
-        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch, cfg.tooltips, cfg.alert_weak, cfg.alert_router, cfg.alert_daily, cfg.ks_keep, signin::on(), cfg.alert_weekly, cfg.auto_check, cfg.check_updates];
+        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch, cfg.tooltips, cfg.alert_weak, cfg.alert_router, cfg.alert_daily, cfg.ks_keep, signin::on(), cfg.alert_weekly, cfg.auto_check, cfg.check_updates, cfg.show_router];
         s.choice = [cfg.position, cfg.accent, cfg.theme, cfg.open_click as u32, screen_choice(cfg.screen)];
     });
 
