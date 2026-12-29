@@ -2734,7 +2734,8 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         Some("Allow internet") => killswitch::allow_anyway(),
                         Some("Turn on") => killswitch::set(true),
                         Some("Turn off") => killswitch::set(false),
-                        Some("See update") => update::open_page(),
+                        Some("Update now") => update::install(),
+                        Some("Open page") => update::open_page("/releases/latest"),
                         _ => {}
                     }
                 }
