@@ -43,6 +43,11 @@ pub fn path(name: &str) -> PathBuf {
     folder().join(name)
 }
 
+/// Shows the folder in File Explorer.
+pub fn open_folder() {
+    let _ = std::process::Command::new("explorer.exe").arg(folder()).spawn();
+}
+
 /// For a copy started as administrator: use this same folder.
 pub fn arg() -> String {
     format!("--data=\"{}\"", folder().display())

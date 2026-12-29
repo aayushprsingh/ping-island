@@ -50,7 +50,7 @@ struct Page {
 
 const PAGES: &[Page] = &[
     Page { name: "Ping", icon: 0xE701, color: GOOD, subtitle: "What to ping and when it counts as slow" },
-    Page { name: "Bar", icon: 0xE7C4, color: 0xB48CFF, subtitle: "The small bar, starting with Windows, and updates" },
+    Page { name: "Bar", icon: 0xE7C4, color: 0xB48CFF, subtitle: "The small bar, where it sits and when it starts" },
     Page { name: "VPN", icon: 0xE72E, color: 0x6FA8FF, subtitle: "How the VPN is found" },
     Page { name: "Alerts", icon: 0xEA8F, color: SLOW, subtitle: "Pop up from the bar when something goes wrong" },
     Page { name: "Data", icon: 0xE896, color: 0x6FA8FF, subtitle: "Data used over Wi-Fi and Ethernet" },
@@ -61,6 +61,7 @@ const PAGES: &[Page] = &[
     Page { name: "App access", icon: 0xE71D, color: 0x6FA8FF, subtitle: "Apps the kill switch lets through, and apps kept offline" },
     Page { name: "Find problems", icon: 0xE9D9, color: 0x3BDDE6, subtitle: "Find out where and when the internet is slow" },
     Page { name: "VPN locations", icon: 0xE774, color: VPN_ON, subtitle: "Compares the locations you use, best first" },
+    Page { name: "About", icon: 0xE946, color: 0x6FA8FF, subtitle: "Version, updates and where to find more" },
 ];
 
 #[derive(Clone, Copy)]
@@ -100,9 +101,6 @@ const ROWS: &[Row] = &[
     Row { page: 1, title: "Tooltips", desc: "Describe items you point at", ctl: Ctl::Toggle(8) },
     Row { page: 1, title: "Upload and download", desc: "Show the speeds in the bar", ctl: Ctl::Toggle(0) },
     Row { page: 1, title: "Start with Windows", desc: "Opens when you sign in", ctl: Ctl::Toggle(6) },
-    Row { page: 1, title: "Check for updates", desc: "Asks GitHub once a day", ctl: Ctl::Toggle(16) },
-    Row { page: 1, title: concat!("Version ", env!("CARGO_PKG_VERSION")), desc: "", ctl: Ctl::Button("Check updates") },
-    Row { page: 1, title: "", desc: "", ctl: Ctl::Button("See update") }, // instead, once there is one
     Row { page: 3, title: "VPN dropped", desc: "Drops, and reconnects", ctl: Ctl::Toggle(1) },
     Row { page: 3, title: "Internet down", desc: "Offline, and back online", ctl: Ctl::Toggle(2) },
     Row { page: 3, title: "Websites not loading", desc: "DNS fails, and works again", ctl: Ctl::Toggle(5) },
@@ -182,6 +180,13 @@ const ROWS: &[Row] = &[
     Row { page: 11, title: "", desc: "", ctl: Ctl::Info(35) },
     Row { page: 11, title: "", desc: "", ctl: Ctl::Info(36) },
     Row { page: 11, title: "", desc: "", ctl: Ctl::Info(37) },
+    // About.
+    Row { page: 12, title: concat!("Version ", env!("CARGO_PKG_VERSION")), desc: "", ctl: Ctl::Button("Check updates") },
+    Row { page: 12, title: "", desc: "", ctl: Ctl::Button("Update now") }, // instead, once there is one
+    Row { page: 12, title: "Check for updates", desc: "Asks GitHub once a day", ctl: Ctl::Toggle(16) },
+    Row { page: 12, title: "What's new", desc: "The changes in each version", ctl: Ctl::Button("Open list") },
+    Row { page: 12, title: "Source code", desc: "Free and open source, GPL-3.0", ctl: Ctl::Button("Open GitHub") },
+    Row { page: 12, title: "Settings and history", desc: "The files it keeps on this PC", ctl: Ctl::Button("Open folder") },
 ];
 
 struct SliderDef {
@@ -396,7 +401,7 @@ fn shown(r: &Row) -> bool {
         Ctl::Info(16) => apps::exact(),                 // on: say so ...
         Ctl::Chart => speedtest::RESULTS.lock().unwrap().len() >= 2, // a chart needs two results
         Ctl::Button("Check updates") => update::newer().is_none(),
-        Ctl::Button("See update") => update::newer().is_some(),
+        Ctl::Button("Update now") => update::newer().is_some(),
         Ctl::Button("Turn on") => !apps::exact(),       // ... off: the button to turn it on
         Ctl::App(n) => n < CONFIG.lock().unwrap().ks_allow.len(),
         Ctl::Info(20..=24) => check::done(),
@@ -513,7 +518,7 @@ unsafe fn draw(g: &Gfx) {
             Ctl::Info(i) => info_text(i),
             Ctl::Chart | Ctl::Day => String::new(),
             Ctl::Button("Check now") => check::hint(),
-            Ctl::Button("Check updates" | "See update") => update::status(),
+            Ctl::Button("Check updates" | "Update now") => update::status(),
             Ctl::Text(2) => router_hint(),
             Ctl::Toggle(7) => killswitch::status_text().to_string(),
             Ctl::App(n) => allowed(n),
@@ -535,7 +540,7 @@ unsafe fn draw(g: &Gfx) {
                 format!("Last {} tests  \u{00B7}  top {} Mbps", r.len(), speedtest::mbps(top))
             }
             Ctl::Day => day::title(),
-            Ctl::Button("See update") => format!("Version {} is out", update::newer().unwrap_or_default()),
+            Ctl::Button("Update now") => format!("Version {} is out", update::newer().unwrap_or_default()),
             Ctl::App(n) => apps::display_name(&allowed(n)),
             Ctl::Blocked(n) => apps::display_name(&blocked(n)),
             _ => row.title.to_string(),
@@ -1000,8 +1005,20 @@ fn press(label: &str) {
         update::check_now();
         return;
     }
-    if label == "See update" {
-        update::open_page();
+    if label == "Update now" {
+        update::install();
+        return;
+    }
+    if label == "Open list" {
+        update::open_page("/blob/main/CHANGELOG.md");
+        return;
+    }
+    if label == "Open GitHub" {
+        update::open_page("");
+        return;
+    }
+    if label == "Open folder" {
+        files::open_folder();
         return;
     }
     if label == "Save file" {

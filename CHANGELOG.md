@@ -2,6 +2,11 @@
 
 Versions are numbered MAJOR.MINOR.PATCH: PATCH for fixes and small features, MINOR for big features, MAJOR for a new generation of the app.
 
+## 1.0.5 (2026-12-29)
+
+- "Update now": when there is a new version, the app can download it, replace itself and restart. Only when you click it. If something goes wrong, the version you have stays.
+- New About page in the settings, with the version, updates, the list of changes, the source code and the folder with your settings.
+
 ## 1.0.4 (2026-12-29)
 
 - The router's ping is no longer in the panel by default. To have it back, switch on "Router ping" under Ping in the settings. The router is still checked for alerts and for "Where is it slow?".

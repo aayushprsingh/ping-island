@@ -71,15 +71,15 @@ There is no account, no tracking and no server of its own. It contacts:
 - your DNS server, to check that website names work (google.com by default)
 - `ipinfo.io`, to show the VPN's location, only while a VPN is connected
 - `speed.cloudflare.com`, only when you start a speed test
-- `github.com`, to see if there is a new version, only if you switch on "Check for updates" (off by default) or check by hand
+- `github.com`, to see if there is a new version, only if you switch on "Check for updates" (off by default) or check by hand, and to download it when you click "Update now" (GitHub sends the file from `release-assets.githubusercontent.com`)
 
 Settings and history are kept in small files in `%LOCALAPPDATA%\Ping Island` (paste that into File Explorer to open it). They can contain your Wi-Fi name, so check them before sharing.
 
 ## Updating and removing
 
-To hear about new versions, switch on "Check for updates" under Bar in the settings. The app only tells you; it never downloads or installs anything itself.
+To hear about new versions, switch on "Check for updates" under About in the settings. When there is one, click "Update now": the app downloads it from this page, replaces itself and restarts. It never does that without your click. With the kill switch on, "Keep blocking if it closes" has to be on too, so that nothing gets out during the restart.
 
-To update, exit the app and replace `pingisland.exe` with the new one. Settings and history stay. When you update from 1.0.0, put the new exe in the same folder as the old one, so it finds them and moves them over.
+To update by hand, exit the app and replace `pingisland.exe` with the new one. Settings and history stay. When you update from 1.0.0, put the new exe in the same folder as the old one, so it finds them and moves them over.
 
 To remove the app, switch off "Start with Windows" and "Start as admin at sign-in" in the settings, exit it, and delete the exe and the `%LOCALAPPDATA%\Ping Island` folder.
 
