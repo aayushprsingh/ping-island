@@ -45,7 +45,7 @@ It is written in Rust with plain Win32 calls. It is one small exe with no instal
 
 ## Using it
 
-Run `pingisland.exe`. Point at the bar to open the panel, and double-click to keep it open. Right-click it, or its icon in the taskbar's hidden icons, for the settings.
+Run `pingisland.exe`. Point at the bar to open the panel, and double-click to keep it open. Right-click it, or its icon in the taskbar's hidden icons, for the settings. A few cards show you this on the first start.
 
 Some parts need administrator rights: the kill switch, blocked apps and exact usage per app. The app asks Windows for them when you turn those on.
 
@@ -77,7 +77,7 @@ Settings and history are kept in small files in `%LOCALAPPDATA%\Ping Island` (pa
 
 ## Updating and removing
 
-To hear about new versions, switch on "Check for updates" under About in the settings. When there is one, click "Update now": the app downloads it from this page, replaces itself and restarts. It never does that without your click. With the kill switch on, "Keep blocking if it closes" has to be on too, so that nothing gets out during the restart.
+To hear about new versions, switch on "Check for updates" under About in the settings (the app also asks you once). When there is one, click "Update now": the app downloads it from this page, replaces itself and restarts. It never does that without your click. With the kill switch on, "Keep blocking if it closes" has to be on too, so that nothing gets out during the restart.
 
 To update by hand, exit the app and replace `pingisland.exe` with the new one. Settings and history stay. When you update from 1.0.0, put the new exe in the same folder as the old one, so it finds them and moves them over.
 
