@@ -20,6 +20,7 @@ mod update;
 mod usage;
 mod vpnlog;
 mod week;
+mod welcome;
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -194,11 +195,12 @@ struct Config {
     admin_start: String,   // the exe a sign-in task starts as administrator (see signin); empty = no task
     check_updates: bool,   // ask GitHub once a day if there's a newer version (see update)
     show_router: bool,     // the router's ping in the island's top line
+    welcome: u32,          // the welcome card that's next (see welcome)
     update_told: String,   // the newer version a card was already shown for
 }
 
 static CONFIG: Mutex<Config> =
-    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, alert_weak: true, alert_router: true, alert_daily: true, alert_weekly: true, auto_check: true, graph_view: 0, position: 0, screen: 0, more_hosts: [String::new(), String::new()], accent: 0, see_through: 8, theme: 0, speed_single: false, speed_quick: false, kill_switch: false, tooltips: true, set_w: settings::WIN_W as u32, set_h: settings::WIN_H as u32, open_click: false, ks_allow: Vec::new(), ks_block: Vec::new(), ks_keep: false, admin_start: String::new(), check_updates: false, show_router: false, update_told: String::new() });
+    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, alert_weak: true, alert_router: true, alert_daily: true, alert_weekly: true, auto_check: true, graph_view: 0, position: 0, screen: 0, more_hosts: [String::new(), String::new()], accent: 0, see_through: 8, theme: 0, speed_single: false, speed_quick: false, kill_switch: false, tooltips: true, set_w: settings::WIN_W as u32, set_h: settings::WIN_H as u32, open_click: false, ks_allow: Vec::new(), ks_block: Vec::new(), ks_keep: false, admin_start: String::new(), check_updates: false, show_router: false, welcome: 1, update_told: String::new() });
 static TRAFFIC: Mutex<VecDeque<(Instant, u64, u64)>> = Mutex::new(VecDeque::new()); // (when, up B/s, down B/s), every second
 static DNS_DOWN: AtomicBool = AtomicBool::new(false); // lookups failing while the ping works
 static PING_THREAD: OnceLock<std::thread::Thread> = OnceLock::new(); // woken early when settings change
@@ -210,8 +212,11 @@ struct Alert {
     color: u32, // BAD / SLOW for problems, GOOD for "it's fine again"
     button: Option<&'static str>, // a button on the card (the kill switch's "Allow internet")
     sticky: bool, // stays up until clicked or replaced, instead of going after a few seconds
+    step: u32,    // a welcome card (see welcome), or 0
 }
 static ALERT_BUTTON: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // the alert card's button, if any
+static ALERT_SECOND: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // a welcome card's second button
+static CARD_H: AtomicU32 = AtomicU32::new(0); // f32 bits: height of the card shown last
 static ALERTS: Mutex<Vec<Alert>> = Mutex::new(Vec::new()); // waiting to be shown by the UI thread
 static SHOWN_ALERT: Mutex<Option<Alert>> = Mutex::new(None); // the alert card on screen
 static MODE: AtomicU32 = AtomicU32::new(0); // f32 bits: expanded shape, 0 = island, 1 = alert card
@@ -503,6 +508,7 @@ fn load_config() {
     cfg.host = "8.8.8.8".into();
     cfg.dns_name = "google.com".into();
     if let Ok(text) = std::fs::read_to_string(config_path()) {
+        cfg.welcome = welcome::UPDATES; // settings from before there were welcome cards
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let v = v.trim();
@@ -546,6 +552,7 @@ fn load_config() {
                 "admin_start" => cfg.admin_start = v.into(),
                 "check_updates" => cfg.check_updates = v == "1",
                 "show_router" => cfg.show_router = v == "1",
+                "welcome" => cfg.welcome = v.parse().unwrap_or(welcome::UPDATES),
                 "update_told" => cfg.update_told = v.into(),
                 _ => {}
             }
@@ -576,10 +583,10 @@ fn apply_config(cfg: Config) {
 
 fn save_config(cfg: &Config) {
     let text = format!(
-        "host={}\nhost2={}\nhost3={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\nalert_weak={}\nalert_router={}\nalert_daily={}\nalert_weekly={}\nauto_check={}\ngraph_view={}\nposition={}\nscreen={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nspeed_quick={}\nkill_switch={}\ntooltips={}\nopen_click={}\nset_w={}\nset_h={}\nks_allow={}\nks_block={}\nks_keep={}\nadmin_start={}\ncheck_updates={}\nshow_router={}\nupdate_told={}\n",
+        "host={}\nhost2={}\nhost3={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\nalert_weak={}\nalert_router={}\nalert_daily={}\nalert_weekly={}\nauto_check={}\ngraph_view={}\nposition={}\nscreen={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nspeed_quick={}\nkill_switch={}\ntooltips={}\nopen_click={}\nset_w={}\nset_h={}\nks_allow={}\nks_block={}\nks_keep={}\nadmin_start={}\ncheck_updates={}\nshow_router={}\nwelcome={}\nupdate_told={}\n",
         cfg.host, cfg.more_hosts[0], cfg.more_hosts[1], cfg.interval_s, cfg.warn_ms, cfg.vpn_match, cfg.graph_min, cfg.bar_traffic as u8,
         cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_windows as u8, cfg.router,
-        cfg.dns_name, cfg.alert_dns as u8, cfg.alert_weak as u8, cfg.alert_router as u8, cfg.alert_daily as u8, cfg.alert_weekly as u8, cfg.auto_check as u8, cfg.graph_view, cfg.position, cfg.screen, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.speed_quick as u8, cfg.kill_switch as u8, cfg.tooltips as u8, cfg.open_click as u8, cfg.set_w, cfg.set_h, cfg.ks_allow.join("|"), cfg.ks_block.join("|"), cfg.ks_keep as u8, cfg.admin_start, cfg.check_updates as u8, cfg.show_router as u8, cfg.update_told
+        cfg.dns_name, cfg.alert_dns as u8, cfg.alert_weak as u8, cfg.alert_router as u8, cfg.alert_daily as u8, cfg.alert_weekly as u8, cfg.auto_check as u8, cfg.graph_view, cfg.position, cfg.screen, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.speed_quick as u8, cfg.kill_switch as u8, cfg.tooltips as u8, cfg.open_click as u8, cfg.set_w, cfg.set_h, cfg.ks_allow.join("|"), cfg.ks_block.join("|"), cfg.ks_keep as u8, cfg.admin_start, cfg.check_updates as u8, cfg.show_router as u8, cfg.welcome, cfg.update_told
     );
     let _ = std::fs::write(config_path(), text);
 }
@@ -880,7 +887,7 @@ fn speed(bps: u64) -> String {
 
 /// Queues a Windows notification (shown from the tray icon by the UI thread).
 fn alert(title: String, text: String, color: u32) {
-    push_alert(Alert { title, text, color, button: None, sticky: false });
+    push_alert(Alert { title, text, color, button: None, sticky: false, step: 0 });
 }
 fn push_alert(al: Alert) {
     ALERTS.lock().unwrap().push(al);
@@ -1814,7 +1821,9 @@ unsafe fn draw_alert(g: &Gfx, w: f32, a: f32) {
     let (cx, cy, r) = (pad + 17.0 * k, ALERT_H * k / 2.0, 17.0 * k);
     g.fill_round(cx - r, cy - r, r * 2.0, r * 2.0, r, argb(al.color, 0.22 * a));
     let ink = argb(al.color, a);
-    if al.color == GOOD {
+    if al.step > 0 {
+        g.dot(cx, cy, 6.5 * k, al.color, a); // the app's own green dot
+    } else if al.color == GOOD {
         // Drawn check mark: short stroke down, long stroke up.
         let pts = [(cx - 6.5 * k, cy + 0.5 * k), (cx - 2.0 * k, cy + 5.0 * k), (cx + 7.0 * k, cy - 5.0 * k)];
         g.stroke(&pts, ink, 2.6 * k);
@@ -1838,6 +1847,27 @@ unsafe fn draw_alert(g: &Gfx, w: f32, a: f32) {
         g.text(label, res.small_bold, b[0], b[1], bw, bh, argb(TEXT, a), 1);
         body_w = b[0] - tx - 10.0 * k;
     }
+    // A welcome card: two buttons in a row below the text.
+    let mut second = [0.0; 4];
+    if al.step > 0 {
+        let mut right = w - pad;
+        for (i, label) in welcome::buttons(al.step).into_iter().enumerate() {
+            let bw = g.text_width(label, res.small_bold) + 26.0 * k;
+            let r = [right - bw, 76.0 * k, bw, 24.0 * k];
+            let over = mouse_over(r);
+            let (fill, ink) = if i == 0 {
+                (argb(accent(), if over { a } else { 0.85 * a }), argb(0x101014, a))
+            } else {
+                (argb(0xFFFFFF, if over { 0.30 } else { 0.18 } * a), argb(TEXT, a))
+            };
+            g.fill_round(r[0], r[1], bw, r[3], r[3] / 2.0, fill);
+            g.text(label, res.small_bold, r[0], r[1], bw, r[3], ink, 1);
+            if i == 0 { b = r } else { second = r }
+            right = r[0] - 8.0 * k;
+        }
+        g.text(&welcome::progress(al.step), res.small, tx, 76.0 * k, 60.0 * k, 24.0 * k, argb(MUTED, a), 0);
+    }
+    *ALERT_SECOND.lock().unwrap() = second;
     *ALERT_BUTTON.lock().unwrap() = b;
     g.text(&al.title, res.alert_title, tx, 10.0 * k, tw, 22.0 * k, argb(TEXT, a), 0);
     g.text(&al.text, res.alert_body, tx, 33.0 * k, body_w, 34.0 * k, argb(0xB4B4C0, a), 3);
@@ -2328,7 +2358,7 @@ unsafe fn render(hwnd: HWND) {
     let pill_w = if CONFIG.lock().unwrap().bar_traffic { PILL_W + PILL_TRAFFIC_W } else { PILL_W };
     let m = f32::from_bits(MODE.load(Relaxed));
     let m = m * m * (3.0 - 2.0 * m);
-    let open_h = lerp(ISLAND_H, ALERT_H, m);
+    let open_h = lerp(ISLAND_H, f32::from_bits(CARD_H.load(Relaxed)), m);
     let w = lerp(pill_w, ISLAND_W, e) * k;
     let h = lerp(PILL_H, open_h, e) * k;
     let (wi, hi) = (w.ceil() as i32, h.ceil() as i32);
@@ -2430,7 +2460,8 @@ unsafe fn anim_step(hwnd: HWND) {
 }
 
 unsafe fn show_alert(hwnd: HWND, al: Alert) {
-    if CONFIG.lock().unwrap().alert_windows {
+    CARD_H.store(if al.step > 0 { welcome::H } else { ALERT_H }.to_bits(), Relaxed);
+    if al.step == 0 && CONFIG.lock().unwrap().alert_windows {
         let mut n = tray_data(hwnd);
         n.uFlags = NIF_INFO;
         n.dwInfoFlags = if al.color == GOOD { NIIF_INFO } else { NIIF_WARNING };
@@ -2453,6 +2484,7 @@ unsafe fn show_alert(hwnd: HWND, al: Alert) {
 unsafe fn dismiss_alert(hwnd: HWND) {
     *SHOWN_ALERT.lock().unwrap() = None;
     *ALERT_BUTTON.lock().unwrap() = [0.0; 4];
+    *ALERT_SECOND.lock().unwrap() = [0.0; 4];
     KillTimer(hwnd, TIMER_ALERT);
     SetTimer(hwnd, TIMER_ANIM, 15, None);
 }
@@ -2463,7 +2495,7 @@ unsafe fn redraw_if_hot_changed(hwnd: HWND) {
     let hot = if !open {
         0
     } else if alert_on() {
-        if mouse_over(*ALERT_BUTTON.lock().unwrap()) { 9 } else { 0 }
+        if mouse_over(*ALERT_BUTTON.lock().unwrap()) { 9 } else if mouse_over(*ALERT_SECOND.lock().unwrap()) { 12 } else { 0 }
     } else if speedtest::screen() {
         if mouse_over(*SPEED_BUTTON.lock().unwrap()) {
             2
@@ -2535,6 +2567,7 @@ unsafe fn watch(hwnd: HWND) {
         // The taskbar sometimes pushes itself above us; stay on top.
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
+    welcome::tick(hwnd);
 }
 
 // ---- Tray icon (lives in the taskbar's hidden icons) ----
@@ -2727,6 +2760,15 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let p = ((lp & 0xFFFF) as i16 as f32, ((lp >> 16) & 0xFFFF) as i16 as f32);
             tip_hide(hwnd);
             // A click on an alert card closes it; its button (if any) does its job first.
+            // (A welcome card only listens to its buttons.)
+            let step = SHOWN_ALERT.lock().unwrap().as_ref().map_or(0, |al| al.step);
+            if step > 0 {
+                let first = inside(*ALERT_BUTTON.lock().unwrap(), p);
+                if first || inside(*ALERT_SECOND.lock().unwrap(), p) {
+                    welcome::press(hwnd, step, first);
+                }
+                return 0;
+            }
             if alert_on() {
                 if inside(*ALERT_BUTTON.lock().unwrap(), p) {
                     let label = SHOWN_ALERT.lock().unwrap().as_ref().and_then(|al| al.button);
@@ -2793,6 +2835,11 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
         }
         WM_LBUTTONDBLCLK => {
+            // On a welcome card: the first click did it, don't press the next card's button too.
+            if SHOWN_ALERT.lock().unwrap().as_ref().is_some_and(|al| al.step > 0) {
+                SKIP_UP.store(true, Relaxed);
+                return 0;
+            }
             // Double-click pins / unpins the island. The first click of it already
             // switched the graph if it landed there, so switch that back.
             let k = scale();

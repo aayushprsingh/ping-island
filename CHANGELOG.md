@@ -2,6 +2,10 @@
 
 Versions are numbered MAJOR.MINOR.PATCH: PATCH for fixes and small features, MINOR for big features, MAJOR for a new generation of the app.
 
+## 1.0.6 (2026-12-29)
+
+- Welcome cards on the first start: how the bar works, and whether to start with Windows and check for updates. If you already use Ping Island, you only get the question about updates, once.
+
 ## 1.0.5 (2026-12-29)
 
 - "Update now": when there is a new version, the app can download it, replace itself and restart. Only when you click it. If something goes wrong, the version you have stays.

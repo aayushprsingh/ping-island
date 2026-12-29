@@ -1534,6 +1534,17 @@ pub fn sync_kill_switch() {
     unsafe { refresh() };
 }
 
+/// Answered on a welcome card: show those switches as they are now.
+pub fn sync_welcome() {
+    let checks = CONFIG.lock().unwrap().check_updates;
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        s.toggles[6] = autostart_on();
+        s.toggles[16] = checks;
+    });
+    unsafe { refresh() };
+}
+
 pub unsafe fn refresh() {
     let hwnd = SETTINGS_HWND.load(Relaxed);
     if !hwnd.is_null() {
