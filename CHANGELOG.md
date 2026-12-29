@@ -2,6 +2,10 @@
 
 Versions are numbered MAJOR.MINOR.PATCH: PATCH for fixes and small features, MINOR for big features, MAJOR for a new generation of the app.
 
+## 1.0.7 (2026-12-29)
+
+- "Who is using my internet?": when your ping jumps because this PC is downloading or uploading a lot, a card names the app. With exact app usage on it knows for sure; without it, it says "Probably", or that it can't tell. The outage history notes it too. You can turn the card off under Alerts.
+
 ## 1.0.6 (2026-12-29)
 
 - Welcome cards on the first start: how the bar works, and whether to start with Windows and check for updates. If you already use Ping Island, you only get the question about updates, once.
