@@ -93,7 +93,9 @@ pub fn explain(kind: outage::Kind) {
                 let mut f = run();
                 // A slow spell lasts until it's 10% under the limit, so judge it by that.
                 f.warn = f.warn * 9 / 10;
-                outage::explain(kind, start, &cause(&f));
+                // This PC using the line itself explains a slow spell best.
+                let own = if kind == outage::Kind::Slow { busy::cause() } else { None };
+                outage::explain(kind, start, &own.unwrap_or_else(|| cause(&f)));
                 return;
             }
             std::thread::sleep(Duration::from_secs(1));

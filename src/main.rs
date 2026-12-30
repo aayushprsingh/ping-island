@@ -5,6 +5,7 @@
 #![windows_subsystem = "windows"]
 
 mod apps;
+mod busy;
 mod check;
 mod day;
 mod files;
@@ -166,6 +167,7 @@ struct Config {
     alert_vpn: bool,     // notify when the VPN drops / comes back
     alert_offline: bool, // notify when the internet goes down / comes back
     alert_slow: bool,    // notify when the ping stays slow for 30 s
+    alert_busy: bool,    // name the app when the ping jumps because of it (see busy)
     alert_windows: bool, // also send a Windows notification (hidden by Do not disturb)
     router: String,      // router to ping; empty = the Wi-Fi's gateway
     dns_name: String,    // name looked up to check DNS works
@@ -200,7 +202,7 @@ struct Config {
 }
 
 static CONFIG: Mutex<Config> =
-    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, alert_weak: true, alert_router: true, alert_daily: true, alert_weekly: true, auto_check: true, graph_view: 0, position: 0, screen: 0, more_hosts: [String::new(), String::new()], accent: 0, see_through: 8, theme: 0, speed_single: false, speed_quick: false, kill_switch: false, tooltips: true, set_w: settings::WIN_W as u32, set_h: settings::WIN_H as u32, open_click: false, ks_allow: Vec::new(), ks_block: Vec::new(), ks_keep: false, admin_start: String::new(), check_updates: false, show_router: false, welcome: 1, update_told: String::new() });
+    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_busy: true, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, alert_weak: true, alert_router: true, alert_daily: true, alert_weekly: true, auto_check: true, graph_view: 0, position: 0, screen: 0, more_hosts: [String::new(), String::new()], accent: 0, see_through: 8, theme: 0, speed_single: false, speed_quick: false, kill_switch: false, tooltips: true, set_w: settings::WIN_W as u32, set_h: settings::WIN_H as u32, open_click: false, ks_allow: Vec::new(), ks_block: Vec::new(), ks_keep: false, admin_start: String::new(), check_updates: false, show_router: false, welcome: 1, update_told: String::new() });
 static TRAFFIC: Mutex<VecDeque<(Instant, u64, u64)>> = Mutex::new(VecDeque::new()); // (when, up B/s, down B/s), every second
 static DNS_DOWN: AtomicBool = AtomicBool::new(false); // lookups failing while the ping works
 static PING_THREAD: OnceLock<std::thread::Thread> = OnceLock::new(); // woken early when settings change
@@ -524,6 +526,7 @@ fn load_config() {
                 "alert_vpn" => cfg.alert_vpn = v == "1",
                 "alert_offline" => cfg.alert_offline = v == "1",
                 "alert_slow" => cfg.alert_slow = v == "1",
+                "alert_busy" => cfg.alert_busy = v == "1",
                 "alert_windows" => cfg.alert_windows = v == "1",
                 "router" => cfg.router = v.into(),
                 "dns_name" if !v.is_empty() => cfg.dns_name = v.into(),
@@ -583,9 +586,9 @@ fn apply_config(cfg: Config) {
 
 fn save_config(cfg: &Config) {
     let text = format!(
-        "host={}\nhost2={}\nhost3={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\nalert_weak={}\nalert_router={}\nalert_daily={}\nalert_weekly={}\nauto_check={}\ngraph_view={}\nposition={}\nscreen={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nspeed_quick={}\nkill_switch={}\ntooltips={}\nopen_click={}\nset_w={}\nset_h={}\nks_allow={}\nks_block={}\nks_keep={}\nadmin_start={}\ncheck_updates={}\nshow_router={}\nwelcome={}\nupdate_told={}\n",
+        "host={}\nhost2={}\nhost3={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_busy={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\nalert_weak={}\nalert_router={}\nalert_daily={}\nalert_weekly={}\nauto_check={}\ngraph_view={}\nposition={}\nscreen={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nspeed_quick={}\nkill_switch={}\ntooltips={}\nopen_click={}\nset_w={}\nset_h={}\nks_allow={}\nks_block={}\nks_keep={}\nadmin_start={}\ncheck_updates={}\nshow_router={}\nwelcome={}\nupdate_told={}\n",
         cfg.host, cfg.more_hosts[0], cfg.more_hosts[1], cfg.interval_s, cfg.warn_ms, cfg.vpn_match, cfg.graph_min, cfg.bar_traffic as u8,
-        cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_windows as u8, cfg.router,
+        cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_busy as u8, cfg.alert_windows as u8, cfg.router,
         cfg.dns_name, cfg.alert_dns as u8, cfg.alert_weak as u8, cfg.alert_router as u8, cfg.alert_daily as u8, cfg.alert_weekly as u8, cfg.auto_check as u8, cfg.graph_view, cfg.position, cfg.screen, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.speed_quick as u8, cfg.kill_switch as u8, cfg.tooltips as u8, cfg.open_click as u8, cfg.set_w, cfg.set_h, cfg.ks_allow.join("|"), cfg.ks_block.join("|"), cfg.ks_keep as u8, cfg.admin_start, cfg.check_updates as u8, cfg.show_router as u8, cfg.welcome, cfg.update_told
     );
     let _ = std::fs::write(config_path(), text);
@@ -1141,7 +1144,8 @@ fn ping_loop() {
                 let detail = format!("Ping averaged {avg} ms (limit {} ms)", cfg.warn_ms);
                 outage::begin(outage::Kind::Slow, detail, SLOW_FOR_S);
                 check::explain(outage::Kind::Slow);
-                if cfg.alert_slow {
+                // (Unless a card just named the app behind it.)
+                if cfg.alert_slow && !(cfg.alert_busy && busy::cause().is_some()) {
                     let text = format!("Ping averaged {avg} ms for {SLOW_FOR_S} seconds (limit {} ms).", cfg.warn_ms);
                     alert("Connection is slow".into(), text, SLOW);
                 }
@@ -2776,6 +2780,7 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         Some("Allow internet") => killswitch::allow_anyway(),
                         Some("Turn on") => killswitch::set(true),
                         Some("Turn off") => killswitch::set(false),
+                        Some("Find out") => settings::open_at(4), // Data: exact app usage
                         Some("Update now") => update::install(),
                         Some("Open page") => update::open_page("/releases/latest"),
                         _ => {}
@@ -2999,6 +3004,7 @@ fn main() {
         std::thread::spawn(dns_loop);
     std::thread::spawn(apps::apps_loop);
     std::thread::spawn(leak::leak_loop);
+    std::thread::spawn(busy::busy_loop);
     std::thread::spawn(killswitch::killswitch_loop);
     std::thread::spawn(update::update_loop);
         // Restarted from settings: back to the same tab, showing it's on.
