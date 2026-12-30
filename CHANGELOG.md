@@ -2,6 +2,10 @@
 
 Versions are numbered MAJOR.MINOR.PATCH: PATCH for fixes and small features, MINOR for big features, MAJOR for a new generation of the app.
 
+## 1.0.9 (2026-12-30)
+
+- A hint when another VPN location is usually clearly faster than the one you're using, judged by the pings you had there on the same network. At most once a day. You can turn it off under Alerts.
+
 ## 1.0.8 (2026-12-30)
 
 - DNS and IPv6 leak check, on the VPN page: says whether website lookups or IPv6 can go around your VPN, with a card when they do. It sends nothing to the internet. At most it knocks on your own router's DNS port, without asking it anything.
