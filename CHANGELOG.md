@@ -2,6 +2,11 @@
 
 Versions are numbered MAJOR.MINOR.PATCH: PATCH for fixes and small features, MINOR for big features, MAJOR for a new generation of the app.
 
+## 1.0.12 (2026-12-30)
+
+- Monthly data limit, on the Data page: set how many GB your plan has and the day it starts again. A card tells you at 80% and at 100%.
+- Fixed: data could be counted twice when Wi-Fi or Ethernet disconnected and came back.
+
 ## 1.0.11 (2026-12-30)
 
 - Uses much less CPU in the background, about a sixth of before in our test. It looks up the network adapters once for all its checks, and again when Windows reports a change, instead of each check asking every second or two.

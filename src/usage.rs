@@ -14,9 +14,8 @@ pub struct Usage {
     pub day: (u16, u16, u16), // year, month, day the "today" counts belong to
     pub day_down: u64,
     pub day_up: u64,
-    pub month: (u16, u16), // year, month
-    pub month_down: u64,
-    pub month_up: u64,
+    days: Vec<Day>, // each day's data, oldest first, for the month (which may start on any day)
+    told: (i64, u32, u32), // the limit card shown last: month it was about (first day), percent, limit
     ping_sum: u64, // today's successful pings: sum of ms and count, for the day's average
     ping_n: u64,
     // The last finished day, for the daily summary card.
@@ -30,13 +29,21 @@ pub struct Usage {
     counted_up: u64,
 }
 
+/// One day's data. Days are counted from 1970.
+#[derive(Clone, PartialEq, Debug)]
+struct Day {
+    day: i64,
+    down: u64,
+    up: u64,
+}
+const KEEP_DAYS: i64 = 70;
+
 pub static USAGE: Mutex<Usage> = Mutex::new(Usage {
     day: (0, 0, 0),
     day_down: 0,
     day_up: 0,
-    month: (0, 0),
-    month_down: 0,
-    month_up: 0,
+    days: Vec::new(),
+    told: (0, 0, 0),
     ping_sum: 0,
     ping_n: 0,
     prev_day: (0, 0, 0),
@@ -77,7 +84,132 @@ fn today() -> (u16, u16, u16) {
     (t.wYear, t.wMonth, t.wDay)
 }
 
+// ---- Dates ----
+fn day_no((y, m, d): (u16, u16, u16)) -> i64 {
+    // Years start in March here, so the leap day comes last.
+    let (y, m) = if m <= 2 { (y as i64 - 1, m as i64 + 9) } else { (y as i64, m as i64 - 3) };
+    365 * y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + (153 * m + 2) / 5 + d as i64 - 1 - 719_468
+}
+fn date(day: i64) -> (u16, u16, u16) {
+    let z = day + 719_468;
+    let mut y = (z * 400 + 200).div_euclid(146_097) + 1;
+    while 365 * y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) > z {
+        y -= 1;
+    }
+    let d = z - (365 * y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400));
+    let m = (5 * d + 2) / 153;
+    let (year, month) = if m >= 10 { (y + 1, m - 9) } else { (y, m + 3) };
+    (year as u16, month as u16, (d - (153 * m + 2) / 5 + 1) as u16)
+}
+/// The day the month around `day` started, when months start on the `starts`th. (In a
+/// month without that day: on its last.)
+fn month_start(day: i64, starts: u32) -> i64 {
+    let (y, m, _) = date(day);
+    let in_month = |y: u16, m: u16| {
+        let next = if m == 12 { (y + 1, 1, 1) } else { (y, m + 1, 1) };
+        (day_no((y, m, 1)) + starts as i64 - 1).min(day_no(next) - 1)
+    };
+    let this = in_month(y, m);
+    if day >= this { this } else if m == 1 { in_month(y - 1, 12) } else { in_month(y, m - 1) }
+}
+fn next_start(day: i64, starts: u32) -> i64 {
+    (day + 1..).find(|&n| month_start(n, starts) == n).unwrap()
+}
+/// "Jan 15"
+fn short(day: i64) -> String {
+    let (_, m, d) = date(day);
+    format!("{} {d}", MONTHS[m as usize - 1])
+}
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+fn note(days: &mut Vec<Day>, day: i64, down: u64, up: u64) {
+    match days.iter_mut().rev().find(|d| d.day == day) {
+        Some(d) => (d.down, d.up) = (d.down + down, d.up + up),
+        None => {
+            days.push(Day { day, down, up });
+            days.sort_by_key(|d| d.day);
+        }
+    }
+}
+fn sum(days: &[Day], from: i64) -> (u64, u64) {
+    days.iter().filter(|d| d.day >= from).fold((0, 0), |t, d| (t.0 + d.down, t.1 + d.up))
+}
+
+/// Data used since the month started: (down, up).
+pub fn month() -> (u64, u64) {
+    let starts = CONFIG.lock().unwrap().month_day;
+    sum(&USAGE.lock().unwrap().days, month_start(day_no(today()), starts))
+}
+/// "This month", or "Since Dec 15" when it doesn't start on the 1st.
+pub fn month_title() -> String {
+    let starts = CONFIG.lock().unwrap().month_day;
+    if starts == 1 { "This month".into() } else { format!("Since {}", short(month_start(day_no(today()), starts))) }
+}
+
+// ---- The monthly limit ----
+/// "500", "1.5" or "1,5" (GB) as millions of bytes; empty is no limit.
+pub fn parse_limit(text: &str) -> Option<u32> {
+    let t = text.trim().to_lowercase().replace(',', ".");
+    let t = t.trim_end_matches("gb").trim();
+    if t.is_empty() {
+        return Some(0);
+    }
+    t.parse::<f64>().ok().filter(|gb| (0.0..=1_000_000.0).contains(gb)).map(|gb| (gb * 1000.0).round() as u32)
+}
+pub fn limit_gb(mb: u32) -> String {
+    if mb == 0 { String::new() } else { format!("{}", mb as f64 / 1000.0) }
+}
+fn percent(used: u64, limit_mb: u32) -> u32 {
+    (used as f64 / (limit_mb as f64 * 1e6) * 100.0).min(9999.0) as u32
+}
+fn level(percent: u32) -> u32 {
+    match percent {
+        100.. => 100,
+        80.. => 80,
+        _ => 0,
+    }
+}
+fn in_days(n: i64) -> String {
+    if n == 1 { "tomorrow".into() } else { format!("in {n} days") }
+}
+
+/// For settings: "82% of 500 GB  ·  starts again on Jan 15, in 16 days"
+pub fn limit_text() -> String {
+    let (limit, starts) = { let c = CONFIG.lock().unwrap(); (c.limit_mb, c.month_day) };
+    let (down, up) = month();
+    let day = day_no(today());
+    let next = next_start(day, starts);
+    format!("{}% of {} GB  \u{00B7}  starts again on {}, {}", percent(down + up, limit.max(1)), limit_gb(limit), short(next), in_days(next - day))
+}
+
+/// The card at 80% and at 100% of the limit, each once a month.
+pub fn limit_alert() -> Option<Alert> {
+    let (limit, starts) = { let c = CONFIG.lock().unwrap(); (c.limit_mb, c.month_day) };
+    if limit == 0 {
+        return None;
+    }
+    let day = day_no(today());
+    let start = month_start(day, starts);
+    let mut u = USAGE.lock().unwrap();
+    let (down, up) = sum(&u.days, start);
+    let used = percent(down + up, limit);
+    let now = (start, level(used), limit);
+    if !worth_telling(u.told, now) {
+        return None;
+    }
+    u.told = now;
+    let next = in_days(next_start(day, starts) - day);
+    let (title, color) = if now.1 == 100 { ("Data limit reached", BAD) } else { ("Data is running low", SLOW) };
+    let text = format!("{used}% of {} GB used. Starts again {next}.", limit_gb(limit));
+    Some(Alert { title: title.into(), text, color, button: Some("Details"), sticky: false, step: 0, app: None })
+}
+fn worth_telling(told: (i64, u32, u32), now: (i64, u32, u32)) -> bool {
+    let before = if (told.0, told.2) == (now.0, now.2) { told.1 } else { 0 };
+    now.1 > before
+}
+
 fn path() -> std::path::PathBuf {
+
     files::path("pingisland-usage.ini")
 }
 
@@ -106,15 +238,13 @@ fn roll(u: &mut Usage) {
         }
         u.week = week;
     }
-    if u.month != (d.0, d.1) {
-        u.month = (d.0, d.1);
-        u.month_down = 0;
-        u.month_up = 0;
-    }
+    let old = day_no(d) - KEEP_DAYS;
+    u.days.retain(|x| x.day > old);
 }
 
 pub fn load() {
     let mut u = USAGE.lock().unwrap();
+    let mut month = ((0, 0), 0, 0); // versions before 1.0.12 only kept the month's sum
     if let Ok(text) = std::fs::read_to_string(path()) {
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
@@ -124,9 +254,19 @@ pub fn load() {
                 "day" if nums.len() == 3 => u.day = (nums[0], nums[1], nums[2]),
                 "day_down" => u.day_down = n,
                 "day_up" => u.day_up = n,
-                "month" if nums.len() == 2 => u.month = (nums[0], nums[1]),
-                "month_down" => u.month_down = n,
-                "month_up" => u.month_up = n,
+                "month" if nums.len() == 2 => month.0 = (nums[0], nums[1]),
+                "month_down" => month.1 = n,
+                "month_up" => month.2 = n,
+                "used" => {
+                    if let [day, down, up] = numbers(v)[..] {
+                        note(&mut u.days, day as i64, down, up);
+                    }
+                }
+                "limit_told" => {
+                    if let [start, percent, limit] = numbers(v)[..] {
+                        u.told = (start as i64, percent as u32, limit as u32);
+                    }
+                }
                 "ping_sum" => u.ping_sum = n,
                 "ping_n" => u.ping_n = n,
                 "prev_day" if nums.len() == 3 => u.prev_day = (nums[0], nums[1], nums[2]),
@@ -141,49 +281,70 @@ pub fn load() {
             }
         }
     }
+    if u.days.is_empty() && u.day.0 != 0 {
+        u.days = from_month(month, (u.day, u.day_down, u.day_up));
+    }
     roll(&mut u);
+}
+
+fn numbers(v: &str) -> Vec<u64> {
+    v.split_whitespace().filter_map(|n| n.parse().ok()).collect()
+}
+
+/// The days made from an older version's sums: the last day it ran, and the rest of that
+/// month on the 1st, as it doesn't say when that was.
+fn from_month((month, down, up): ((u16, u16), u64, u64), (day, day_down, day_up): ((u16, u16, u16), u64, u64)) -> Vec<Day> {
+    let mut days = Vec::new();
+    if month == (day.0, day.1) {
+        note(&mut days, day_no((day.0, day.1, 1)), down.saturating_sub(day_down), up.saturating_sub(day_up));
+    }
+    note(&mut days, day_no(day), day_down, day_up);
+    days
 }
 
 fn uptime_s() -> u64 {
     (unsafe { GetTickCount64() }) / 1000
 }
 
-/// Seconds since local midnight, and since the 1st of this month.
-fn since_midnight_and_month_start() -> (u64, u64) {
+/// Seconds since local midnight.
+fn since_midnight() -> u64 {
     let mut t = unsafe { zeroed::<SYSTEMTIME>() };
     unsafe { GetLocalTime(&mut t) };
-    let today = t.wHour as u64 * 3600 + t.wMinute as u64 * 60 + t.wSecond as u64;
-    (today, (t.wDay as u64 - 1) * 86400 + today)
+    t.wHour as u64 * 3600 + t.wMinute as u64 * 60 + t.wSecond as u64
 }
 
 /// At start: adds what Windows counted while the widget wasn't running.
 /// `down`/`up` are Windows' counters now (bytes since the PC started).
 pub fn catch_up(down: u64, up: u64) {
     let mut u = USAGE.lock().unwrap();
+    let ran = u.day; // the last day it ran
     roll(&mut u);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let uptime = uptime_s();
     let boot = now.saturating_sub(uptime);
     let same_start = u.boot != 0 && boot.abs_diff(u.boot) < 120;
-    let (missed_down, missed_up) = if same_start && down >= u.counted_down && up >= u.counted_up {
+    let (missed_down, missed_up) = if same_start {
         // Same PC start: just the part we hadn't counted yet.
-        (down - u.counted_down, up - u.counted_up)
+        (down.saturating_sub(u.counted_down), up.saturating_sub(u.counted_up))
     } else if u.boot == 0 {
         // First run of this version: today's counts so far are already part of the counters.
         (down.saturating_sub(u.day_down), up.saturating_sub(u.day_up))
     } else {
-        // New PC start (or counters reset): everything since the start is new.
+        // New PC start: everything since the start is new.
         (down, up)
     };
-    // Only add it where it surely belongs: the PC started today / this month.
-    let (since_midnight, since_month) = since_midnight_and_month_start();
-    if uptime <= since_midnight {
+    // On the day it surely belongs to, or else the nearest one known: the last day it ran,
+    // or the day the PC started.
+    let midnight = since_midnight();
+    let today = day_no(u.day);
+    if uptime <= midnight {
         u.day_down += missed_down;
         u.day_up += missed_up;
-    }
-    if uptime <= since_month {
-        u.month_down += missed_down;
-        u.month_up += missed_up;
+        note(&mut u.days, today, missed_down, missed_up);
+    } else {
+        let started = today - (uptime - midnight).div_ceil(86400) as i64;
+        let day = if same_start && ran.0 != 0 { day_no(ran).max(started) } else { started };
+        note(&mut u.days, day, missed_down, missed_up);
     }
     u.boot = boot;
     u.counted_down = down;
@@ -196,20 +357,26 @@ pub fn add(down_delta: u64, up_delta: u64, down: u64, up: u64) {
     roll(&mut u);
     u.day_down += down_delta;
     u.day_up += up_delta;
-    u.month_down += down_delta;
-    u.month_up += up_delta;
+    let today = day_no(u.day);
+    note(&mut u.days, today, down_delta, up_delta);
     u.counted_down = down;
     u.counted_up = up;
 }
 
 pub fn save() {
     let u = USAGE.lock().unwrap();
-    let text = format!(
+    // (The calendar month's sum is only for going back to an older version.)
+    let (month_down, month_up) = sum(&u.days, month_start(day_no(u.day), 1));
+    let mut text = format!(
         "day={}-{:02}-{:02}\nday_down={}\nday_up={}\nmonth={}-{:02}\nmonth_down={}\nmonth_up={}\nping_sum={}\nping_n={}\nprev_day={}-{:02}-{:02}\nprev_down={}\nprev_up={}\nprev_ping={}\nweek={}\nboot={}\ncounted_down={}\ncounted_up={}\n",
-        u.day.0, u.day.1, u.day.2, u.day_down, u.day_up, u.month.0, u.month.1, u.month_down, u.month_up,
+        u.day.0, u.day.1, u.day.2, u.day_down, u.day_up, u.day.0, u.day.1, month_down, month_up,
         u.ping_sum, u.ping_n, u.prev_day.0, u.prev_day.1, u.prev_day.2, u.prev_down, u.prev_up,
         u.prev_ping.map_or(String::new(), |p| p.to_string()), u.week, u.boot, u.counted_down, u.counted_up
     );
+    text += &format!("limit_told={} {} {}\n", u.told.0, u.told.1, u.told.2);
+    for d in &u.days {
+        text += &format!("used={} {} {}\n", d.day, d.down, d.up);
+    }
     let _ = std::fs::write(path(), text);
 }
 
@@ -255,7 +422,6 @@ pub fn take_summary() -> Option<(String, String)> {
     let title = if yesterday.starts_with(&day) {
         "Yesterday".to_string()
     } else {
-        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         format!("{} {}", MONTHS[(date.1 as usize).clamp(1, 12) - 1], date.2)
     };
     Some((title, text))
@@ -283,4 +449,66 @@ pub fn line(down: u64, up: u64) -> String {
         size(up),
         size(down + up)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_both_ways() {
+        assert_eq!(day_no((1970, 1, 1)), 0);
+        assert_eq!(day_no((2026, 12, 30)), 20_817);
+        for n in (0..60_000).step_by(1) {
+            assert_eq!(day_no(date(n)), n);
+        }
+        assert_eq!(date(day_no((2028, 2, 29)) + 1), (2028, 3, 1));
+    }
+
+    #[test]
+    fn months_that_start_on_any_day() {
+        let start = |d, starts| date(month_start(day_no(d), starts));
+        assert_eq!(start((2026, 12, 30), 1), (2026, 12, 1));
+        assert_eq!(start((2026, 12, 14), 15), (2026, 11, 15));
+        assert_eq!(start((2026, 12, 15), 15), (2026, 12, 15));
+        assert_eq!(start((2027, 1, 3), 15), (2026, 12, 15));
+        // February has no 31st: that month starts on its last day.
+        assert_eq!(start((2027, 2, 28), 31), (2027, 2, 28));
+        assert_eq!(start((2027, 3, 5), 31), (2027, 2, 28));
+        assert_eq!(date(next_start(day_no((2027, 1, 31)), 31)), (2027, 2, 28));
+        assert_eq!(date(next_start(day_no((2026, 12, 30)), 1)), (2027, 1, 1));
+    }
+
+    #[test]
+    fn limit_as_typed() {
+        assert_eq!(parse_limit("500"), Some(500_000));
+        assert_eq!(parse_limit(" 1,5 GB "), Some(1500));
+        assert_eq!(parse_limit(""), Some(0));
+        assert_eq!(parse_limit("lots"), None);
+        assert_eq!(parse_limit("-5"), None);
+        assert_eq!((limit_gb(1500), limit_gb(500_000), limit_gb(0)), ("1.5".into(), "500".into(), "".into()));
+    }
+
+    #[test]
+    fn each_card_once_a_month() {
+        assert_eq!((level(79), level(80), level(99), level(100)), (0, 80, 80, 100));
+        assert_eq!((percent(400_000_000_000, 500_000), percent(1, 500_000)), (80, 0));
+        assert!(!worth_telling((0, 0, 0), (5, 0, 500)));
+        assert!(worth_telling((0, 0, 0), (5, 80, 500)));
+        assert!(!worth_telling((5, 80, 500), (5, 80, 500)));
+        assert!(worth_telling((5, 80, 500), (5, 100, 500)));
+        assert!(!worth_telling((5, 100, 500), (5, 100, 500)));
+        assert!(worth_telling((5, 100, 500), (35, 80, 500))); // the next month
+        assert!(worth_telling((5, 100, 500), (5, 80, 600))); // another limit
+    }
+
+    #[test]
+    fn older_versions_month_is_kept() {
+        let days = from_month(((2026, 12), 900, 90), ((2026, 12, 30), 100, 10));
+        assert_eq!(sum(&days, day_no((2026, 12, 1))), (900, 90));
+        assert_eq!(sum(&days, day_no((2026, 12, 30))), (100, 10));
+        // On the 1st both are the same day.
+        let days = from_month(((2026, 12), 100, 10), ((2026, 12, 1), 100, 10));
+        assert_eq!((days.len(), sum(&days, 0)), (1, (100, 10)));
+    }
 }

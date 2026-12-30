@@ -90,25 +90,45 @@ pub fn adapters(fresh: bool) -> Arc<Adapters> {
     value
 }
 
-/// Total bytes received and sent by the real network adapters (Wi-Fi, Ethernet...).
-/// Virtual and filter adapters are skipped so VPN traffic isn't counted twice.
-pub fn total_bytes() -> Option<(u64, u64)> {
+/// What the real network adapters (Wi-Fi, Ethernet...) counted since the PC started: (LUID,
+/// bytes received, bytes sent). Virtual and filter adapters are skipped so VPN traffic
+/// isn't counted twice. Ones without a connection now are in it too: they keep their count.
+pub fn counters() -> Option<Vec<(u64, u64, u64)>> {
     static CARDS: Mutex<Option<Kept<Vec<u64>>>> = Mutex::new(None); // the real ones' LUIDs
     let told = told();
+    let count = |r: &MIB_IF_ROW2| (unsafe { r.InterfaceLuid.Value }, r.InOctets, r.OutOctets);
     let mut cards = CARDS.lock().unwrap();
     let change = CHANGES.load(Relaxed);
     if let Some(k) = cards.as_ref().filter(|k| told && k.good(CARDS_OLD_S, change)) {
-        if let Some(total) = k.value.iter().try_fold((0, 0), |sum, &luid| Some(add(sum, &row(luid)?))) {
-            return Some(total);
+        if let Some(list) = k.value.iter().map(|&luid| Some(count(&row(luid)?))).collect() {
+            return Some(list);
         }
     }
-    let rows = real_cards()?;
-    *cards = Some(Kept { value: rows.iter().map(|r| unsafe { r.InterfaceLuid.Value }).collect(), at: Instant::now(), change });
-    Some(rows.iter().fold((0, 0), add))
+    let list: Vec<_> = real_cards()?.iter().map(count).collect();
+    *cards = Some(Kept { value: list.iter().map(|c| c.0).collect(), at: Instant::now(), change });
+    Some(list)
 }
 
-fn add(sum: (u64, u64), r: &MIB_IF_ROW2) -> (u64, u64) {
-    if r.OperStatus == IfOperStatusUp { (sum.0 + r.InOctets, sum.1 + r.OutOctets) } else { sum }
+pub fn total(list: &[(u64, u64, u64)]) -> (u64, u64) {
+    list.iter().fold((0, 0), |t, c| (t.0 + c.1, t.1 + c.2))
+}
+
+/// Turns the counters into bytes moved since the last look, per adapter: one that goes
+/// away and comes back carries on where it was, instead of counting everything again.
+pub struct Meter(std::collections::HashMap<u64, (u64, u64)>);
+
+impl Meter {
+    pub fn new(list: &[(u64, u64, u64)]) -> Self {
+        Self(list.iter().map(|&(id, d, u)| (id, (d, u))).collect())
+    }
+    pub fn step(&mut self, list: &[(u64, u64, u64)]) -> (u64, u64) {
+        list.iter().fold((0, 0), |sum, &(id, d, u)| {
+            let (d0, u0) = self.0.insert(id, (d, u)).unwrap_or((0, 0));
+            // Lower than before: the adapter started counting from zero again.
+            let part = |now: u64, before: u64| if now >= before { now - before } else { now };
+            (sum.0 + part(d, d0), sum.1 + part(u, u0))
+        })
+    }
 }
 
 /// One adapter's counters: far less work than the whole table.
@@ -148,6 +168,16 @@ mod tests {
         assert!(k(3, 0).good(5, 3));
         assert!(!k(3, 0).good(5, 4)); // Windows reported something
         assert!(!k(3, 6).good(5, 3)); // too old
+    }
+
+    #[test]
+    fn a_reconnect_counts_nothing_twice() {
+        let mut m = Meter::new(&[(1, 5000, 500)]);
+        assert_eq!(m.step(&[(1, 5100, 510)]), (100, 10));
+        assert_eq!(m.step(&[]), (0, 0)); // gone
+        assert_eq!(m.step(&[(1, 5150, 510)]), (50, 0)); // and back
+        assert_eq!(m.step(&[(1, 5150, 510), (2, 30, 3)]), (30, 3)); // a new one
+        assert_eq!(m.step(&[(1, 20, 2), (2, 30, 3)]), (20, 2)); // starts from zero
     }
 
     #[test]
