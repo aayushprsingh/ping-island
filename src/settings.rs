@@ -127,6 +127,11 @@ const ROWS: &[Row] = &[
     Row { page: 4, title: "Monthly limit used", desc: "", ctl: Ctl::Info(40) },
     Row { page: 4, title: "Monthly limit in GB", desc: "Tells you at 80% and 100%", ctl: Ctl::Text(6) },
     Row { page: 4, title: "Month starts on", desc: "The day your plan starts again", ctl: Ctl::Slider(4) },
+    // This month per network, the most used first.
+    Row { page: 4, title: "", desc: "", ctl: Ctl::Info(41) },
+    Row { page: 4, title: "", desc: "", ctl: Ctl::Info(42) },
+    Row { page: 4, title: "", desc: "", ctl: Ctl::Info(43) },
+    Row { page: 4, title: "", desc: "", ctl: Ctl::Info(44) },
     Row { page: 4, title: "Daily summary", desc: "Yesterday's outages, data, ping", ctl: Ctl::Toggle(11) },
     Row { page: 4, title: "Weekly summary", desc: "The last 7 days, on Mondays", ctl: Ctl::Toggle(14) },
     Row { page: 4, title: "", desc: "", ctl: Ctl::Info(15) },
@@ -415,6 +420,7 @@ fn shown(r: &Row) -> bool {
         Ctl::Button("Turn on") => !apps::exact(),       // ... off: the button to turn it on
         Ctl::App(n) => n < CONFIG.lock().unwrap().ks_allow.len(),
         Ctl::Info(40) => CONFIG.lock().unwrap().limit_mb > 0,
+        Ctl::Info(i @ 41..=44) => usage::networks().len() > i - 41,
         Ctl::Info(20..=24) => check::done(),
         Ctl::Info(i @ 31..=37) => vpnlog::places() > i - 31,
         Ctl::Blocked(n) => n < CONFIG.lock().unwrap().ks_block.len(),
@@ -596,6 +602,7 @@ fn router_hint() -> String {
 fn info_title(i: usize) -> String {
     match i {
         3 => return usage::month_title(),
+        41..=44 => return usage::network_card(i - 41).0,
         10 => return outage::summary().0,
         11..=14 => return outage_at(i - 11).map(|e| outage::title(&e)).unwrap_or_default(),
         15 if apps::exact() => return "Apps now  \u{00B7}  speed, and total since the app started".into(),
@@ -619,6 +626,7 @@ fn info_text(i: usize) -> String {
     match i {
         10 => return outage::summary().1,
         40 => return usage::limit_text(),
+        41..=44 => return usage::network_card(i - 41).1,
         15 => return apps::summary(),
         17 => return leak::summary().1,
         38 | 39 => return leakcheck::card(i == 38).1,

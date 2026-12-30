@@ -29,10 +29,11 @@ pub struct Usage {
     counted_up: u64,
 }
 
-/// One day's data. Days are counted from 1970.
+/// One day's data on one network. Days are counted from 1970.
 #[derive(Clone, PartialEq, Debug)]
 struct Day {
     day: i64,
+    net: String, // the network's name; empty when it isn't known
     down: u64,
     up: u64,
 }
@@ -122,17 +123,45 @@ fn short(day: i64) -> String {
 }
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-fn note(days: &mut Vec<Day>, day: i64, down: u64, up: u64) {
-    match days.iter_mut().rev().find(|d| d.day == day) {
+fn note(days: &mut Vec<Day>, day: i64, net: &str, down: u64, up: u64) {
+    if down == 0 && up == 0 {
+        return;
+    }
+    match days.iter_mut().rev().find(|d| d.day == day && d.net == net) {
         Some(d) => (d.down, d.up) = (d.down + down, d.up + up),
         None => {
-            days.push(Day { day, down, up });
+            days.push(Day { day, net: net.into(), down, up });
             days.sort_by_key(|d| d.day);
         }
     }
 }
 fn sum(days: &[Day], from: i64) -> (u64, u64) {
     days.iter().filter(|d| d.day >= from).fold((0, 0), |t, d| (t.0 + d.down, t.1 + d.up))
+}
+
+/// Data per network from that day on, the most used first; unknown ones together at the end.
+fn per_network(days: &[Day], from: i64) -> Vec<(String, u64, u64)> {
+    let mut list: Vec<(String, u64, u64)> = Vec::new();
+    for d in days.iter().filter(|d| d.day >= from) {
+        match list.iter_mut().find(|n| n.0 == d.net) {
+            Some(n) => (n.1, n.2) = (n.1 + d.down, n.2 + d.up),
+            None => list.push((d.net.clone(), d.down, d.up)),
+        }
+    }
+    list.sort_by_key(|n| (n.0.is_empty(), std::cmp::Reverse(n.1 + n.2)));
+    list
+}
+/// The networks used this month, for settings. Empty until one is known by name.
+pub fn networks() -> Vec<(String, u64, u64)> {
+    let starts = CONFIG.lock().unwrap().month_day;
+    let list = per_network(&USAGE.lock().unwrap().days, month_start(day_no(today()), starts));
+    if list.first().is_some_and(|n| !n.0.is_empty()) { list } else { Vec::new() }
+}
+/// Card `n` of them: (title, line).
+pub fn network_card(n: usize) -> (String, String) {
+    let Some((net, down, up)) = networks().into_iter().nth(n) else { return Default::default() };
+    let title = if net.is_empty() { "Not known on which network".into() } else { format!("On {net}") };
+    (title, line(down, up))
 }
 
 /// Data used since the month started: (down, up).
@@ -258,8 +287,8 @@ pub fn load() {
                 "month_down" => month.1 = n,
                 "month_up" => month.2 = n,
                 "used" => {
-                    if let [day, down, up] = numbers(v)[..] {
-                        note(&mut u.days, day as i64, down, up);
+                    if let Some((day, net, down, up)) = parse_used(v) {
+                        note(&mut u.days, day, net, down, up);
                     }
                 }
                 "limit_told" => {
@@ -287,6 +316,14 @@ pub fn load() {
     roll(&mut u);
 }
 
+/// "20817 2000 300 HomeWiFi" (the name can have spaces, or be missing)
+fn parse_used(v: &str) -> Option<(i64, &str, u64, u64)> {
+    let mut p = v.splitn(4, ' ');
+    let mut n = || p.next()?.trim().parse::<u64>().ok();
+    let (day, down, up) = (n()?, n()?, n()?);
+    Some((day as i64, p.next().unwrap_or("").trim(), down, up))
+}
+
 fn numbers(v: &str) -> Vec<u64> {
     v.split_whitespace().filter_map(|n| n.parse().ok()).collect()
 }
@@ -296,9 +333,9 @@ fn numbers(v: &str) -> Vec<u64> {
 fn from_month((month, down, up): ((u16, u16), u64, u64), (day, day_down, day_up): ((u16, u16, u16), u64, u64)) -> Vec<Day> {
     let mut days = Vec::new();
     if month == (day.0, day.1) {
-        note(&mut days, day_no((day.0, day.1, 1)), down.saturating_sub(day_down), up.saturating_sub(day_up));
+        note(&mut days, day_no((day.0, day.1, 1)), "", down.saturating_sub(day_down), up.saturating_sub(day_up));
     }
-    note(&mut days, day_no(day), day_down, day_up);
+    note(&mut days, day_no(day), "", day_down, day_up);
     days
 }
 
@@ -340,25 +377,26 @@ pub fn catch_up(down: u64, up: u64) {
     if uptime <= midnight {
         u.day_down += missed_down;
         u.day_up += missed_up;
-        note(&mut u.days, today, missed_down, missed_up);
+        note(&mut u.days, today, "", missed_down, missed_up);
     } else {
         let started = today - (uptime - midnight).div_ceil(86400) as i64;
         let day = if same_start && ran.0 != 0 { day_no(ran).max(started) } else { started };
-        note(&mut u.days, day, missed_down, missed_up);
+        note(&mut u.days, day, "", missed_down, missed_up);
     }
     u.boot = boot;
     u.counted_down = down;
     u.counted_up = up;
 }
 
-/// Adds the bytes moved in the last moment; `down`/`up` are Windows' counters now.
-pub fn add(down_delta: u64, up_delta: u64, down: u64, up: u64) {
+/// Adds the bytes moved in the last moment on this network; `down`/`up` are Windows'
+/// counters now.
+pub fn add(net: &str, down_delta: u64, up_delta: u64, down: u64, up: u64) {
     let mut u = USAGE.lock().unwrap();
     roll(&mut u);
     u.day_down += down_delta;
     u.day_up += up_delta;
     let today = day_no(u.day);
-    note(&mut u.days, today, down_delta, up_delta);
+    note(&mut u.days, today, net, down_delta, up_delta);
     u.counted_down = down;
     u.counted_up = up;
 }
@@ -375,7 +413,7 @@ pub fn save() {
     );
     text += &format!("limit_told={} {} {}\n", u.told.0, u.told.1, u.told.2);
     for d in &u.days {
-        text += &format!("used={} {} {}\n", d.day, d.down, d.up);
+        text += &format!("used={} {} {} {}\n", d.day, d.down, d.up, d.net);
     }
     let _ = std::fs::write(path(), text);
 }
@@ -500,6 +538,20 @@ mod tests {
         assert!(!worth_telling((5, 100, 500), (5, 100, 500)));
         assert!(worth_telling((5, 100, 500), (35, 80, 500))); // the next month
         assert!(worth_telling((5, 100, 500), (5, 80, 600))); // another limit
+    }
+
+    #[test]
+    fn each_network_apart() {
+        assert_eq!(parse_used("9 200 30 My Home 5"), Some((9, "My Home 5", 200, 30)));
+        assert_eq!(parse_used("9 200 30"), Some((9, "", 200, 30))); // from 1.0.12
+        assert_eq!(parse_used("9 200"), None);
+        let mut days = Vec::new();
+        for (day, net, down) in [(1, "Home", 900), (5, "Home", 10), (5, "Cafe", 30), (5, "", 99), (6, "Home", 5), (6, "Cafe", 0)] {
+            note(&mut days, day, net, down, 0);
+        }
+        let list = per_network(&days, 5);
+        assert_eq!(list, vec![("Cafe".into(), 30, 0), ("Home".into(), 15, 0), ("".into(), 99, 0)]);
+        assert_eq!(sum(&days, 5), (144, 0));
     }
 
     #[test]
