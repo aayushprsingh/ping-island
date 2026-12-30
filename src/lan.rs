@@ -26,6 +26,7 @@ pub struct Lan {
     pub signal: Option<i32>, // Wi-Fi signal in dBm, e.g. -64 (None for Ethernet / unknown)
     pub gateway: Option<Ipv4Addr>, // the router's address
     pub channel: Option<u32>,      // Wi-Fi channel, e.g. 36 (None for Ethernet / unknown)
+    pub hotspot: Option<hotspot::Kind>, // data counts here: a phone, or a metered network
     pub link_mbps: Option<u64>,    // the adapter's link speed (receive), e.g. 721
 }
 
@@ -97,8 +98,25 @@ unsafe fn release(obj: *mut c_void) {
     }
 }
 
-/// Name of the network that the given adapter is connected to.
-fn network_name(adapter_guid: &str) -> Option<String> {
+const IID_ICONNECTION_COST: GUID = GUID::from_u128(0xDCB0000A_570F_4A9B_8D69_199FDBA5723B);
+
+/// Whether Windows counts this connection as metered: any cost but "unrestricted" (1) or
+/// "unknown" (0).
+unsafe fn is_metered(conn: *mut c_void) -> bool {
+    type Query = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
+    type GetCost = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+    let mut cost = null_mut();
+    if method::<Query>(conn, 0)(conn, &IID_ICONNECTION_COST, &mut cost) != 0 || cost.is_null() {
+        return false;
+    }
+    let mut flags = 0u32;
+    let ok = method::<GetCost>(cost, 3)(cost, &mut flags) == 0;
+    release(cost);
+    ok && flags & !1 != 0
+}
+
+/// Name of the network that the given adapter is connected to, and whether it's metered.
+fn network_name(adapter_guid: &str) -> Option<(String, bool)> {
     type GetConnections = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
     type Next = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut u32) -> i32;
     type GetAdapterId = unsafe extern "system" fn(*mut c_void, *mut GUID) -> i32;
@@ -124,7 +142,7 @@ fn network_name(adapter_guid: &str) -> Option<String> {
                 if method::<GetNetwork>(conn, 7)(conn, &mut net) == 0 {
                     let mut bstr: *const u16 = null();
                     if method::<GetName>(net, 7)(net, &mut bstr) == 0 && !bstr.is_null() {
-                        found = Some(wstr(bstr));
+                        found = Some((wstr(bstr), is_metered(conn)));
                         SysFreeString(bstr);
                     }
                     release(net);
@@ -249,18 +267,23 @@ thread_local! {
 
 thread_local! {
     // (adapter id, network name, when looked up): the name only changes with the network.
-    static NAME: RefCell<(String, String, Option<Instant>)> = const { RefCell::new((String::new(), String::new(), None)) };
+    /// (adapter and net::changes() it was for, name and metered, when)
+    static NAME: RefCell<Option<((String, u32), (String, bool), Instant)>> = const { RefCell::new(None) };
 }
 const NAME_REFRESH: Duration = Duration::from_secs(60);
 
 pub fn current() -> Option<Lan> {
     let (kind, guid, gateway, link_mbps) = active_adapter()?;
-    let mut name = NAME.with(|n| {
+    // Asked again after a minute, or as soon as Windows reports a change: another Wi-Fi.
+    let of = (guid, net::changes());
+    let (mut name, metered) = NAME.with(|n| {
         let mut n = n.borrow_mut();
-        if n.0 != guid || n.2.is_none_or(|t| t.elapsed() > NAME_REFRESH) {
-            *n = (guid.clone(), network_name(&guid).unwrap_or_default(), Some(Instant::now()));
+        if let Some((_, known, _)) = n.as_ref().filter(|(for_, known, at)| *for_ == of && !known.0.is_empty() && at.elapsed() < NAME_REFRESH) {
+            return known.clone();
         }
-        n.1.clone()
+        let known = network_name(&of.0).unwrap_or_default();
+        *n = Some((of, known.clone(), Instant::now()));
+        known
     });
     if kind == "Wi-Fi" && !name.is_empty() {
         name = CLEANED.with(|c| {
@@ -274,5 +297,5 @@ pub fn current() -> Option<Lan> {
     let wifi = kind == "Wi-Fi";
     let signal = if wifi { wifi_rssi() } else { None };
     let channel = if wifi { wifi_channel() } else { None };
-    Some(Lan { kind, name, signal, gateway, channel, link_mbps })
+    Some(Lan { kind, name, signal, gateway, channel, hotspot: hotspot::kind(metered, gateway), link_mbps })
 }

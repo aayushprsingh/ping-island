@@ -24,6 +24,12 @@ unsafe extern "system" fn on_route(_: *const c_void, _: *const MIB_IPFORWARD_ROW
     CHANGES.fetch_add(1, Relaxed);
 }
 
+/// Goes up each time Windows reports a change in adapters, addresses or routes.
+pub fn changes() -> u32 {
+    told();
+    CHANGES.load(Relaxed)
+}
+
 /// Whether Windows tells us about changes. If it won't, nothing is shared.
 fn told() -> bool {
     static TOLD: OnceLock<bool> = OnceLock::new();

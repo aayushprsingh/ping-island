@@ -109,6 +109,7 @@ const ROWS: &[Row] = &[
     Row { page: 3, title: "Slow connection", desc: "Slow for 30 seconds in a row", ctl: Ctl::Toggle(3) },
     Row { page: 3, title: "Who is using it", desc: "Names the app if ping jumps", ctl: Ctl::Toggle(18) },
     Row { page: 3, title: "New app online", desc: "Its first time, and can block it", ctl: Ctl::Toggle(21) },
+    Row { page: 3, title: "Hotspot data", desc: "", ctl: Ctl::Toggle(22) },
     Row { page: 3, title: "Router down", desc: "Stops answering, and is back", ctl: Ctl::Toggle(10) },
     Row { page: 3, title: "Weak Wi-Fi", desc: "Signal weak for 30 seconds", ctl: Ctl::Toggle(9) },
     Row { page: 3, title: "Windows notification too", desc: "Hidden by Do not disturb", ctl: Ctl::Toggle(4) },
@@ -268,14 +269,14 @@ struct State {
     view: (f32, f32),  // size of the window's inside (logical pixels)
     scroll: f32,       // how far the cards are scrolled down  // slider being dragged
     value: [u32; 5],
-    toggles: [bool; 22],
+    toggles: [bool; 23],
     edits: [HWND; 7],
     choice: [u32; CHOICES],
 }
 
 thread_local! {
     static ST: RefCell<State> = const {
-        RefCell::new(State { page: 0, hover: None, drag: None, grab: None, view: (WIN_W, WIN_H), scroll: 0.0, value: [2, 150, 2, 8, 1], toggles: [false; 22], edits: [null_mut(); 7], choice: [0; CHOICES] })
+        RefCell::new(State { page: 0, hover: None, drag: None, grab: None, view: (WIN_W, WIN_H), scroll: 0.0, value: [2, 150, 2, 8, 1], toggles: [false; 23], edits: [null_mut(); 7], choice: [0; CHOICES] })
     };
 }
 
@@ -545,6 +546,7 @@ unsafe fn draw(g: &Gfx) {
             Ctl::Button("Check updates" | "Update now") => update::status(),
             Ctl::Text(2) => router_hint(),
             Ctl::Text(6) if CONFIG.lock().unwrap().limit_mb == 0 => "Empty means no limit".into(),
+            Ctl::Toggle(22) => hotspot::hint().into(),
             Ctl::Toggle(7) => killswitch::status_text().to_string(),
             Ctl::App(n) => allowed(n),
             Ctl::Blocked(n) => blocked(n),
@@ -1183,6 +1185,7 @@ unsafe fn apply(hwnd: HWND) {
     cfg.alert_leak = toggles[19];
     cfg.alert_place = toggles[20];
     cfg.alert_newapp = toggles[21];
+    cfg.alert_hotspot = toggles[22];
     if toggles[6] != autostart_on() {
         set_autostart(toggles[6]); // kept in Windows' startup list, not in the ini
     }
@@ -1524,7 +1527,7 @@ pub unsafe fn open() {
         s.hover = None;
         s.drag = None;
         s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min), snap(3, cfg.see_through), snap(4, cfg.month_day)];
-        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch, cfg.tooltips, cfg.alert_weak, cfg.alert_router, cfg.alert_daily, cfg.ks_keep, signin::on(), cfg.alert_weekly, cfg.auto_check, cfg.check_updates, cfg.show_router, cfg.alert_busy, cfg.alert_leak, cfg.alert_place, cfg.alert_newapp];
+        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch, cfg.tooltips, cfg.alert_weak, cfg.alert_router, cfg.alert_daily, cfg.ks_keep, signin::on(), cfg.alert_weekly, cfg.auto_check, cfg.check_updates, cfg.show_router, cfg.alert_busy, cfg.alert_leak, cfg.alert_place, cfg.alert_newapp, cfg.alert_hotspot];
         s.choice = [cfg.position, cfg.accent, cfg.theme, cfg.open_click as u32, screen_choice(cfg.screen)];
     });
 
