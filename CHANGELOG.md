@@ -2,6 +2,10 @@
 
 Versions are numbered MAJOR.MINOR.PATCH: PATCH for fixes and small features, MINOR for big features, MAJOR for a new generation of the app.
 
+## 1.0.14 (2026-12-30)
+
+- Data per app for today: with exact app usage on, the Data page lists the five apps that used the most today. The totals now survive a restart of the app or the PC, and start again at midnight.
+
 ## 1.0.13 (2026-12-30)
 
 - Data per network: the Data page shows how much of this month's data went over each Wi-Fi or Ethernet network. It counts from this version on.
