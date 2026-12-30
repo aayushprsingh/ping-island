@@ -1,7 +1,7 @@
 // Which apps use the internet.
 //
 // As administrator (after "Exact app usage" in settings restarts the widget that way):
-// each app's download / upload speed right now and its total since the widget started,
+// each app's download / upload speed right now and its total today,
 // from Windows' per-connection byte counters (TCP extended statistics, IPv4 and IPv6).
 // Windows only lets an administrator switch those counters on, so otherwise this
 // falls back to counting each app's open internet connections.
@@ -33,7 +33,7 @@ pub struct App {
     pub conns: usize,    // open internet connections
     pub down_bps: u64,   // exact mode: bytes per second right now
     pub up_bps: u64,
-    pub total_down: u64, // exact mode: bytes since the widget started
+    pub total_down: u64, // exact mode: bytes today
     pub total_up: u64,
 }
 
@@ -59,12 +59,72 @@ pub struct Conn {
     pub row: [u32; 13], // MIB_TCPROW_LH (5 words) or MIB_TCP6ROW (13 words)
 }
 
+// ---- Today, per app (exact mode only) ----
+/// What each app used today: (day, app -> bytes down and up). Kept in a file, so it goes on
+/// after a restart.
+static TODAY: Mutex<(i64, Option<Totals>)> = Mutex::new((0, None));
+type Totals = HashMap<String, (u64, u64)>;
+const SAVE_S: u64 = 60;
+
+fn today_path() -> std::path::PathBuf {
+    files::path("pingisland-apps-today.txt")
+}
+fn today_text(day: i64, totals: &Totals) -> String {
+    let mut text = format!("day {day}\n");
+    for (name, (down, up)) in totals {
+        text += &format!("{down} {up} {name}\n");
+    }
+    text
+}
+fn parse_today(text: &str) -> Option<(i64, Totals)> {
+    let mut lines = text.lines();
+    let day = lines.next()?.strip_prefix("day ")?.trim().parse().ok()?;
+    let app = |l: &str| {
+        let mut p = l.splitn(3, ' ');
+        let (down, up) = (p.next()?.parse().ok()?, p.next()?.parse().ok()?);
+        Some((p.next()?.to_string(), (down, up)))
+    };
+    Some((day, lines.filter_map(app).collect()))
+}
+
+/// Today's totals, for reading or adding. They're read from the file the first time, and
+/// start again on a new day.
+fn with_today<T>(f: impl FnOnce(&mut Totals) -> T) -> T {
+    let now = usage::today_no();
+    let mut t = TODAY.lock().unwrap();
+    if t.1.is_none() {
+        let (day, totals) = std::fs::read_to_string(today_path()).ok().and_then(|x| parse_today(&x)).unwrap_or_default();
+        *t = (day, Some(totals));
+    }
+    if t.0 != now {
+        *t = (now, Some(Totals::new()));
+    }
+    f(t.1.as_mut().unwrap())
+}
+pub fn save_today() {
+    if exact() {
+        let text = with_today(|t| today_text(usage::today_no(), t));
+        let _ = std::fs::write(today_path(), text);
+    }
+}
+/// The apps that used the most today: (name, bytes down, bytes up).
+pub fn today() -> Vec<(String, u64, u64)> {
+    let mut list: Vec<_> = with_today(|t| t.iter().filter(|(_, n)| n.0 + n.1 > 0).map(|(a, n)| (a.clone(), n.0, n.1)).collect());
+    list.sort_by(|a, b| (b.1 + b.2).cmp(&(a.1 + a.2)).then(a.0.cmp(&b.0)));
+    list
+}
+/// Card `n` of them for settings: (title, line).
+pub fn today_card(n: usize) -> (String, String) {
+    let Some((name, down, up)) = today().into_iter().nth(n) else { return Default::default() };
+    (format!("{name} today"), usage::line(down, up))
+}
+
 pub fn apps_loop() {
     let mut names: HashMap<String, String> = HashMap::new(); // exe path -> display name
     let me = std::process::id();
-    // Exact mode: last byte counts per connection, and each app's totals.
+    // Exact mode: last byte counts per connection.
     let mut seen: HashMap<(bool, [u32; 13]), (u64, u64)> = HashMap::new();
-    let mut totals: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut saved = Instant::now();
     let mut last = Instant::now();
     loop {
         let looking = wanted();
@@ -113,10 +173,18 @@ pub fn apps_loop() {
                 m.1 += up;
             }
             seen = now_seen; // closed connections drop out
+            let totals = with_today(|t| {
+                for (name, (down, up)) in &moved {
+                    let n = t.entry(name.clone()).or_default();
+                    *n = (n.0 + down, n.1 + up);
+                }
+                t.clone()
+            });
+            if saved.elapsed().as_secs() >= SAVE_S {
+                saved = Instant::now();
+                save_today();
+            }
             for (name, (down, up)) in moved {
-                let t = totals.entry(name.clone()).or_default();
-                t.0 += down;
-                t.1 += up;
                 let a = slot(&mut apps, &name);
                 a.down_bps = (down as f64 / secs) as u64;
                 a.up_bps = (up as f64 / secs) as u64;
@@ -340,5 +408,18 @@ pub fn summary() -> String {
         }
         Some(list) if exact() => list.iter().take(SUMMARY).map(|a| format!("{}  {}", a.name, usage_text(a))).collect::<Vec<_>>().join("   |   "),
         Some(list) => list.iter().take(SUMMARY).map(|a| format!("{} ({})", a.name, a.conns)).collect::<Vec<_>>().join("  \u{00B7}  "),
+    }
+}
+
+#[cfg(test)]
+mod today_tests {
+    use super::*;
+
+    #[test]
+    fn todays_file_reads_back() {
+        let totals: Totals = [("Google Chrome".to_string(), (500, 20)), ("7 Zip 2".to_string(), (1, 2))].into();
+        assert_eq!(parse_today(&today_text(20817, &totals)), Some((20817, totals)));
+        assert_eq!(parse_today(""), None);
+        assert_eq!(parse_today("day 5\nbroken line\n"), Some((5, Totals::new())));
     }
 }

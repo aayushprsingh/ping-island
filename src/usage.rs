@@ -79,6 +79,10 @@ pub fn take_week() -> bool {
     WEEK_DUE.swap(false, Relaxed)
 }
 
+/// Today, counted from 1970.
+pub fn today_no() -> i64 {
+    day_no(today())
+}
 fn today() -> (u16, u16, u16) {
     let mut t = unsafe { zeroed() };
     unsafe { GetLocalTime(&mut t) };

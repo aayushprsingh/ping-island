@@ -18,7 +18,7 @@ Get the newest `ping-island-….zip` from the [releases page](https://github.com
 - Ping in green, amber or red, with VPN state and optional upload / download speeds
 - Graphs for ping, traffic, apps and the last 24 hours (click the graph to switch)
 - Up to three servers (click the ping to switch)
-- Data used today and this month, also per Wi-Fi network
+- Data used today and this month, also per Wi-Fi network, and per app for today (with exact app usage on)
 - Choice of position, screen (or follow the mouse), colours, and light or dark
 
 ![Panel views: usage per app, the last 24 hours, a speed test, and the light theme](assets/screenshots/views.png)
