@@ -2,6 +2,11 @@
 
 Versions are numbered MAJOR.MINOR.PATCH: PATCH for fixes and small features, MINOR for big features, MAJOR for a new generation of the app.
 
+## 1.0.15 (2026-12-30)
+
+- Hotspot data: a card when more than 100 MB goes by within 5 minutes on a phone hotspot, or on a network Windows treats as metered. It names the app when exact app usage is on. You can turn it off under Alerts.
+- Fixed: after switching to another Wi-Fi, the old name could stay for up to a minute.
+
 ## 1.0.14 (2026-12-30)
 
 - Data per app for today: with exact app usage on, the Data page lists the five apps that used the most today. The totals now survive a restart of the app or the PC, and start again at midnight.
