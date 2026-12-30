@@ -814,7 +814,8 @@ fn traffic_loop() {
             let (moved_down, moved_up) = meter.get_or_insert_with(|| net::Meter::new(list)).step(list);
             usage::SINCE_START_DOWN.store(d1, Relaxed);
             usage::SINCE_START_UP.store(u1, Relaxed);
-            usage::add(moved_down, moved_up, d1, u1);
+            let net = LAN.lock().unwrap().as_ref().map_or(String::new(), |l| if l.name.is_empty() { l.kind.into() } else { l.name.clone() });
+            usage::add(&net, moved_down, moved_up, d1, u1);
             let down = (moved_down as f64 / secs) as u64;
             let up = (moved_up as f64 / secs) as u64;
             DOWN_BPS.store(down, Relaxed);

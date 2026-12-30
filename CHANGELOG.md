@@ -2,6 +2,10 @@
 
 Versions are numbered MAJOR.MINOR.PATCH: PATCH for fixes and small features, MINOR for big features, MAJOR for a new generation of the app.
 
+## 1.0.13 (2026-12-30)
+
+- Data per network: the Data page shows how much of this month's data went over each Wi-Fi or Ethernet network. It counts from this version on.
+
 ## 1.0.12 (2026-12-30)
 
 - Monthly data limit, on the Data page: set how many GB your plan has and the day it starts again. A card tells you at 80% and at 100%.
