@@ -11,7 +11,7 @@
 
 use super::*;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use windows_sys::Win32::NetworkManagement::IpHelper::{GetBestRoute2, GAA_FLAG_INCLUDE_GATEWAYS, MIB_IPFORWARD_ROW2};
+use windows_sys::Win32::NetworkManagement::IpHelper::{GetBestRoute2, MIB_IPFORWARD_ROW2};
 use windows_sys::Win32::Networking::WinSock::{
     bind, closesocket, connect, getsockopt, ioctlsocket, select, socket, WSAGetLastError, AF_INET, AF_INET6, FD_SET, FIONBIO,
     INVALID_SOCKET, SOCKADDR, SOCKADDR_IN, SOCKADDR_INET, SOCK_STREAM, SOL_SOCKET, SO_ERROR, TIMEVAL, WSAEACCES, WSAECONNREFUSED,
@@ -285,48 +285,32 @@ fn v6_state(nets: &[Net], way: Option<u32>, seen: bool) -> State {
 // ---- Adapters ----
 /// The VPN's, and the ones that lead to the internet without it.
 fn adapters(needle: &str) -> Vec<Net> {
-    let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
-    let mut size: u32 = 32 * 1024;
-    for _ in 0..3 {
-        let mut buf = vec![0u64; size as usize / 8 + 1];
-        let r = unsafe { GetAdaptersAddresses(0, flags, null(), buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH, &mut size) };
-        if r == ERROR_BUFFER_OVERFLOW {
-            continue;
+    let mut list = Vec::new();
+    for a in net::adapters(false).up() {
+        let vpn = unsafe { vpn_hit(a, needle) };
+        if !vpn && a.FirstGatewayAddress.is_null() {
+            continue; // leads nowhere
         }
-        let mut list = Vec::new();
-        let mut p = if r == 0 { buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH } else { null() };
-        while !p.is_null() {
-            let a = unsafe { &*p };
-            p = a.Next;
-            if a.OperStatus != IfOperStatusUp || a.IfType == 24 || a.IfType == 131 || a.FirstUnicastAddress.is_null() {
-                continue;
+        let mut n = Net { vpn, index: [unsafe { a.Anonymous1.Anonymous.IfIndex }, a.Ipv6IfIndex], ..Net::default() };
+        let mut u = a.FirstUnicastAddress;
+        while !u.is_null() {
+            match unsafe { leak::sock_ip((*u).Address.lpSockaddr) } {
+                Some(IpAddr::V4(ip)) => n.addr = n.addr.or(Some(ip)),
+                Some(IpAddr::V6(ip)) => n.v6 |= ip.segments()[0] & 0xe000 == 0x2000,
+                None => {}
             }
-            let vpn = unsafe { vpn_hit(a, needle) };
-            if !vpn && a.FirstGatewayAddress.is_null() {
-                continue; // leads nowhere
-            }
-            let mut n = Net { vpn, index: [unsafe { a.Anonymous1.Anonymous.IfIndex }, a.Ipv6IfIndex], ..Net::default() };
-            let mut u = a.FirstUnicastAddress;
-            while !u.is_null() {
-                match unsafe { leak::sock_ip((*u).Address.lpSockaddr) } {
-                    Some(IpAddr::V4(ip)) => n.addr = n.addr.or(Some(ip)),
-                    Some(IpAddr::V6(ip)) => n.v6 |= ip.segments()[0] & 0xe000 == 0x2000,
-                    None => {}
-                }
-                u = unsafe { (*u).Next };
-            }
-            let mut d = a.FirstDnsServerAddress;
-            while !d.is_null() {
-                // (fec0:: ones are Windows' placeholders for "none".)
-                let ip = unsafe { leak::sock_ip((*d).Address.lpSockaddr) };
-                n.dns.extend(ip.filter(|ip| !matches!(ip, IpAddr::V6(v) if v.segments()[0] == 0xfec0)));
-                d = unsafe { (*d).Next };
-            }
-            list.push(n);
+            u = unsafe { (*u).Next };
         }
-        return list;
+        let mut d = a.FirstDnsServerAddress;
+        while !d.is_null() {
+            // (fec0:: ones are Windows' placeholders for "none".)
+            let ip = unsafe { leak::sock_ip((*d).Address.lpSockaddr) };
+            n.dns.extend(ip.filter(|ip| !matches!(ip, IpAddr::V6(v) if v.segments()[0] == 0xfec0)));
+            d = unsafe { (*d).Next };
+        }
+        list.push(n);
     }
-    Vec::new()
+    list
 }
 
 #[cfg(test)]

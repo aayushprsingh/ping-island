@@ -30,10 +30,10 @@ use super::*;
 use std::collections::HashSet;
 use std::net::IpAddr;
 use windows_sys::core::GUID;
-use windows_sys::Win32::NetworkManagement::IpHelper::GAA_FLAG_INCLUDE_GATEWAYS;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 
 const CHECK_MS: u64 = 1000;
+const CHECK_OFF_MS: u64 = 3000; // while it's off and no app is blocked
 const RPC_C_AUTHN_WINNT: u32 = 10;
 /// Our group of filters in the filter engine.
 const SUBLAYER: GUID = GUID::from_u128(0x7c1f5a2e_3b6d_4e8f_9a10_5d2c8e4b7f31);
@@ -73,7 +73,7 @@ static STATE: Mutex<State> = Mutex::new(State::Off);
 /// "Allow internet" on the alert: lift the block until the VPN is back.
 static PAUSED: AtomicBool = AtomicBool::new(false);
 /// Set to look again at once rather than at the next check.
-static WAKE: AtomicBool = AtomicBool::new(false);
+static WAKE: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
 /// The VPN is up (as the kill switch last saw it).
 static VPN_UP: AtomicBool = AtomicBool::new(false);
 /// The blocked apps' filters are in place.
@@ -102,13 +102,14 @@ pub fn stays_on_exit() -> bool {
 }
 /// Look again now (the allowed apps changed).
 pub fn wake() {
-    WAKE.store(true, Relaxed);
+    *WAKE.0.lock().unwrap() = true;
+    WAKE.1.notify_all();
 }
 
 /// The alert's "Allow internet" button: lifts the block until the VPN is back.
 pub fn allow_anyway() {
     PAUSED.store(true, Relaxed);
-    WAKE.store(true, Relaxed);
+    wake();
 }
 
 /// The island's shield was clicked: ask first, on a card with the button that does it.
@@ -155,7 +156,7 @@ pub fn set(on: bool) {
         save_config(&cfg);
         settings::sync_kill_switch();
     }
-    WAKE.store(true, Relaxed);
+    wake();
 }
 
 // ---- The block that stays when the widget closes ----
@@ -253,13 +254,10 @@ fn same(a: &GUID, b: &GUID) -> bool {
 }
 
 /// Waits for the next check, or less if something asked to look again.
-fn nap() {
-    for _ in 0..(CHECK_MS / 50) {
-        if WAKE.swap(false, Relaxed) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+fn nap(ms: u64) {
+    let asked = WAKE.0.lock().unwrap();
+    let (mut asked, _) = WAKE.1.wait_timeout_while(asked, Duration::from_millis(ms), |asked| !*asked).unwrap();
+    *asked = false;
 }
 
 fn blocked_alert() {
@@ -358,7 +356,8 @@ pub fn killswitch_loop() {
             let c = CONFIG.lock().unwrap();
             (c.kill_switch, c.ks_keep, c.vpn_match.trim().to_lowercase(), c.ks_allow.clone(), c.ks_block.clone())
         };
-        let vpn = vpn_luid(&needle);
+        // (Off, a shared look at the adapters will do. On, it always looks for itself.)
+        let vpn = vpn_luid(&needle, want);
         let was_up = VPN_UP.swap(vpn.is_some(), Relaxed);
         if vpn.is_some() {
             last_vpn = vpn;
@@ -375,7 +374,7 @@ pub fn killswitch_loop() {
                 (false, true) => State::NeedsAdmin,
                 (false, false) => State::Off,
             };
-            nap();
+            nap(if want || state() == State::Kept { CHECK_MS } else { CHECK_OFF_MS });
             continue;
         }
         if !want {
@@ -441,7 +440,7 @@ pub fn killswitch_loop() {
                 _ => {}
             }
         }
-        nap();
+        nap(if want || engine.is_some() { CHECK_MS } else { CHECK_OFF_MS });
     }
 }
 
@@ -576,29 +575,8 @@ fn cond_flags(flags: u32) -> FWPM_FILTER_CONDITION0 {
 }
 
 /// The VPN adapter's LUID, while it's up.
-fn vpn_luid(needle: &str) -> Option<u64> {
-    let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    let mut size: u32 = 32 * 1024;
-    for _ in 0..3 {
-        let mut buf = vec![0u64; size as usize / 8 + 1];
-        let r = unsafe { GetAdaptersAddresses(0, flags, null(), buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH, &mut size) };
-        if r == ERROR_BUFFER_OVERFLOW {
-            continue;
-        }
-        if r != 0 {
-            return None;
-        }
-        let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
-        while !p.is_null() {
-            let a = unsafe { &*p };
-            if a.OperStatus == IfOperStatusUp && a.IfType != 24 && a.IfType != 131 && !a.FirstUnicastAddress.is_null() && unsafe { vpn_hit(a, needle) } {
-                return Some(unsafe { a.Luid.Value });
-            }
-            p = a.Next;
-        }
-        return None;
-    }
-    None
+fn vpn_luid(needle: &str, fresh: bool) -> Option<u64> {
+    net::adapters(fresh).up().find(|a| unsafe { vpn_hit(a, needle) }).map(|a| unsafe { a.Luid.Value })
 }
 
 /// The VPN's servers: internet addresses with a route of their own, which VPN apps
@@ -751,6 +729,21 @@ pub fn status_text() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wake_ends_the_nap() {
+        let start = Instant::now();
+        let other = std::thread::spawn(|| nap(20_000));
+        std::thread::sleep(Duration::from_millis(100));
+        wake();
+        other.join().unwrap();
+        assert!(start.elapsed().as_secs() < 5);
+        wake(); // asked before the nap: it isn't lost
+        nap(20_000);
+        assert!(start.elapsed().as_secs() < 5);
+        nap(50); // and counts only once
+        assert!(start.elapsed().as_millis() >= 150);
+    }
 
     #[test]
     fn vpn_apps_by_name() {

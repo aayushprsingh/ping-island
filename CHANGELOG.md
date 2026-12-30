@@ -2,6 +2,10 @@
 
 Versions are numbered MAJOR.MINOR.PATCH: PATCH for fixes and small features, MINOR for big features, MAJOR for a new generation of the app.
 
+## 1.0.11 (2026-12-30)
+
+- Uses much less CPU in the background, about a sixth of before in our test. It looks up the network adapters once for all its checks, and again when Windows reports a change, instead of each check asking every second or two.
+
 ## 1.0.10 (2026-12-30)
 
 - "New app online": a card the first time an app uses the internet, with a Block button. It learns your usual apps for 3 days first, without cards. You can turn it off under Alerts.
