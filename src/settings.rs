@@ -123,7 +123,10 @@ const ROWS: &[Row] = &[
     Row { page: 2, title: "Leak log", desc: "Each app that skipped the VPN", ctl: Ctl::Button("Open leak log") },
     Row { page: 4, title: "Since the PC started", desc: "", ctl: Ctl::Info(1) },
     Row { page: 4, title: "Today", desc: "", ctl: Ctl::Info(2) },
-    Row { page: 4, title: "This month", desc: "", ctl: Ctl::Info(3) },
+    Row { page: 4, title: "", desc: "", ctl: Ctl::Info(3) },
+    Row { page: 4, title: "Monthly limit used", desc: "", ctl: Ctl::Info(40) },
+    Row { page: 4, title: "Monthly limit in GB", desc: "Tells you at 80% and 100%", ctl: Ctl::Text(6) },
+    Row { page: 4, title: "Month starts on", desc: "The day your plan starts again", ctl: Ctl::Slider(4) },
     Row { page: 4, title: "Daily summary", desc: "Yesterday's outages, data, ping", ctl: Ctl::Toggle(11) },
     Row { page: 4, title: "Weekly summary", desc: "The last 7 days, on Mondays", ctl: Ctl::Toggle(14) },
     Row { page: 4, title: "", desc: "", ctl: Ctl::Info(15) },
@@ -202,11 +205,12 @@ struct SliderDef {
     unit: &'static str,
 }
 
-const SLIDERS: [SliderDef; 4] = [
+const SLIDERS: [SliderDef; 5] = [
     SliderDef { min: 1, max: 30, step: 1, unit: "s" },
     SliderDef { min: 20, max: 500, step: 10, unit: "ms" },
     SliderDef { min: 1, max: GRAPH_MAX_MIN, step: 1, unit: "min" },
     SliderDef { min: 0, max: SEE_THROUGH_MAX, step: 2, unit: "%" },
+    SliderDef { min: 1, max: 31, step: 1, unit: "" },
 ];
 
 /// The options of each Choice control.
@@ -252,15 +256,15 @@ struct State {
     grab: Option<f32>, // dragging the scroll bar: where on its thumb it was grabbed
     view: (f32, f32),  // size of the window's inside (logical pixels)
     scroll: f32,       // how far the cards are scrolled down  // slider being dragged
-    value: [u32; 4],
+    value: [u32; 5],
     toggles: [bool; 22],
-    edits: [HWND; 6],
+    edits: [HWND; 7],
     choice: [u32; CHOICES],
 }
 
 thread_local! {
     static ST: RefCell<State> = const {
-        RefCell::new(State { page: 0, hover: None, drag: None, grab: None, view: (WIN_W, WIN_H), scroll: 0.0, value: [2, 150, 2, 8], toggles: [false; 22], edits: [null_mut(); 6], choice: [0; CHOICES] })
+        RefCell::new(State { page: 0, hover: None, drag: None, grab: None, view: (WIN_W, WIN_H), scroll: 0.0, value: [2, 150, 2, 8, 1], toggles: [false; 22], edits: [null_mut(); 7], choice: [0; CHOICES] })
     };
 }
 
@@ -410,6 +414,7 @@ fn shown(r: &Row) -> bool {
         Ctl::Button("Update now") => update::newer().is_some(),
         Ctl::Button("Turn on") => !apps::exact(),       // ... off: the button to turn it on
         Ctl::App(n) => n < CONFIG.lock().unwrap().ks_allow.len(),
+        Ctl::Info(40) => CONFIG.lock().unwrap().limit_mb > 0,
         Ctl::Info(20..=24) => check::done(),
         Ctl::Info(i @ 31..=37) => vpnlog::places() > i - 31,
         Ctl::Blocked(n) => n < CONFIG.lock().unwrap().ks_block.len(),
@@ -526,6 +531,7 @@ unsafe fn draw(g: &Gfx) {
             Ctl::Button("Check now") => check::hint(),
             Ctl::Button("Check updates" | "Update now") => update::status(),
             Ctl::Text(2) => router_hint(),
+            Ctl::Text(6) if CONFIG.lock().unwrap().limit_mb == 0 => "Empty means no limit".into(),
             Ctl::Toggle(7) => killswitch::status_text().to_string(),
             Ctl::App(n) => allowed(n),
             Ctl::Blocked(n) => blocked(n),
@@ -589,6 +595,7 @@ fn router_hint() -> String {
 
 fn info_title(i: usize) -> String {
     match i {
+        3 => return usage::month_title(),
         10 => return outage::summary().0,
         11..=14 => return outage_at(i - 11).map(|e| outage::title(&e)).unwrap_or_default(),
         15 if apps::exact() => return "Apps now  \u{00B7}  speed, and total since the app started".into(),
@@ -611,6 +618,7 @@ fn info_text(i: usize) -> String {
     use usage::{line, SINCE_START_DOWN, SINCE_START_UP, USAGE};
     match i {
         10 => return outage::summary().1,
+        40 => return usage::limit_text(),
         15 => return apps::summary(),
         17 => return leak::summary().1,
         38 | 39 => return leakcheck::card(i == 38).1,
@@ -637,8 +645,8 @@ fn info_text(i: usize) -> String {
             line(u.day_down, u.day_up)
         }
         3 => {
-            let u = USAGE.lock().unwrap();
-            line(u.month_down, u.month_up)
+            let (down, up) = usage::month();
+            line(down, up)
         }
         _ => vpn_summary(),
     }
@@ -1133,6 +1141,11 @@ unsafe fn apply(hwnd: HWND) {
     cfg.warn_ms = value[1];
     cfg.graph_min = value[2];
     cfg.see_through = value[3];
+    cfg.month_day = value[4];
+    match usage::parse_limit(&edit_text(edits[6])) {
+        Some(mb) => cfg.limit_mb = mb,
+        None => _ = SetWindowTextW(edits[6], wide(&usage::limit_gb(cfg.limit_mb)).as_ptr()), // not a number
+    }
     cfg.bar_traffic = toggles[0];
     cfg.alert_vpn = toggles[1];
     cfg.alert_offline = toggles[2];
@@ -1493,7 +1506,7 @@ pub unsafe fn open() {
         s.grab = None;
         s.hover = None;
         s.drag = None;
-        s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min), snap(3, cfg.see_through)];
+        s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min), snap(3, cfg.see_through), snap(4, cfg.month_day)];
         s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch, cfg.tooltips, cfg.alert_weak, cfg.alert_router, cfg.alert_daily, cfg.ks_keep, signin::on(), cfg.alert_weekly, cfg.auto_check, cfg.check_updates, cfg.show_router, cfg.alert_busy, cfg.alert_leak, cfg.alert_place, cfg.alert_newapp];
         s.choice = [cfg.position, cfg.accent, cfg.theme, cfg.open_click as u32, screen_choice(cfg.screen)];
     });
@@ -1524,8 +1537,8 @@ pub unsafe fn open() {
     SendMessageW(hwnd, WM_SETICON, 0, app_icon(SM_CXSMICON) as LPARAM);
     SendMessageW(hwnd, WM_SETICON, 1, app_icon(SM_CXICON) as LPARAM);
 
-    let texts = [cfg.host.clone(), cfg.vpn_match.clone(), cfg.router.clone(), cfg.dns_name.clone(), cfg.more_hosts[0].clone(), cfg.more_hosts[1].clone()];
-    let mut edits = [null_mut(); 6];
+    let texts = [cfg.host.clone(), cfg.vpn_match.clone(), cfg.router.clone(), cfg.dns_name.clone(), cfg.more_hosts[0].clone(), cfg.more_hosts[1].clone(), usage::limit_gb(cfg.limit_mb)];
+    let mut edits = [null_mut(); 7];
     for (i, text) in texts.iter().enumerate() {
         edits[i] = CreateWindowExW(
             0,

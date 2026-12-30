@@ -28,6 +28,7 @@ Get the newest `ping-island-….zip` from the [releases page](https://github.com
 - An app that goes online for the first time, with a Block button (it learns your usual apps for 3 days first)
 - DNS or IPv6 going around the VPN
 - Another VPN location that is usually faster, at most once a day
+- Your monthly data limit, at 80% and 100% (set it on the Data page, with the day your plan starts again)
 - Daily and weekly summaries
 - Each one can be turned off, and they can show as normal Windows notifications too
 
