@@ -42,6 +42,8 @@ pub struct Leak {
 pub static LEAKS: Mutex<Vec<Leak>> = Mutex::new(Vec::new());
 /// A VPN is up and the watch is checking.
 pub static WATCHING: AtomicBool = AtomicBool::new(false);
+/// One of them was over IPv6, since the VPN connected.
+pub static OVER_V6: AtomicBool = AtomicBool::new(false);
 
 pub fn leak_loop() {
     let me = std::process::id();
@@ -51,6 +53,7 @@ pub fn leak_loop() {
         let needle = CONFIG.lock().unwrap().vpn_match.trim().to_lowercase();
         let Some(outside) = outside_addresses(&needle) else {
             WATCHING.store(false, Relaxed);
+            OVER_V6.store(false, Relaxed);
             known.clear();
             continue;
         };
@@ -75,6 +78,9 @@ pub fn leak_loop() {
                 continue; // the VPN app reaching its server
             }
             let app = if path.is_empty() { "Windows services".to_string() } else { apps::display_name(&path) };
+            if remote.is_ipv6() {
+                OVER_V6.store(true, Relaxed);
+            }
             note(app, remote, local);
         }
         known = now; // closed connections drop out
@@ -167,7 +173,7 @@ pub fn host_routes() -> HashSet<IpAddr> {
     set
 }
 
-unsafe fn sock_ip(sa: *const SOCKADDR) -> Option<IpAddr> {
+pub unsafe fn sock_ip(sa: *const SOCKADDR) -> Option<IpAddr> {
     if sa.is_null() {
         return None;
     }

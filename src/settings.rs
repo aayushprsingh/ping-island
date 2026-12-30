@@ -102,6 +102,7 @@ const ROWS: &[Row] = &[
     Row { page: 1, title: "Upload and download", desc: "Show the speeds in the bar", ctl: Ctl::Toggle(0) },
     Row { page: 1, title: "Start with Windows", desc: "Opens when you sign in", ctl: Ctl::Toggle(6) },
     Row { page: 3, title: "VPN dropped", desc: "Drops, and reconnects", ctl: Ctl::Toggle(1) },
+    Row { page: 3, title: "VPN leaks", desc: "DNS or IPv6 goes around it", ctl: Ctl::Toggle(19) },
     Row { page: 3, title: "Internet down", desc: "Offline, and back online", ctl: Ctl::Toggle(2) },
     Row { page: 3, title: "Websites not loading", desc: "DNS fails, and works again", ctl: Ctl::Toggle(5) },
     Row { page: 3, title: "Slow connection", desc: "Slow for 30 seconds in a row", ctl: Ctl::Toggle(3) },
@@ -114,6 +115,8 @@ const ROWS: &[Row] = &[
     Row { page: 2, title: "Found now", desc: "", ctl: Ctl::Info(0) },
 
     Row { page: 2, title: "Time connected", desc: "", ctl: Ctl::Info(19) },
+    Row { page: 2, title: "", desc: "", ctl: Ctl::Info(38) },
+    Row { page: 2, title: "", desc: "", ctl: Ctl::Info(39) },
     Row { page: 2, title: "", desc: "", ctl: Ctl::Info(17) },
     Row { page: 2, title: "Leak log", desc: "Each app that skipped the VPN", ctl: Ctl::Button("Open leak log") },
     Row { page: 4, title: "Since the PC started", desc: "", ctl: Ctl::Info(1) },
@@ -248,14 +251,14 @@ struct State {
     view: (f32, f32),  // size of the window's inside (logical pixels)
     scroll: f32,       // how far the cards are scrolled down  // slider being dragged
     value: [u32; 4],
-    toggles: [bool; 19],
+    toggles: [bool; 20],
     edits: [HWND; 6],
     choice: [u32; CHOICES],
 }
 
 thread_local! {
     static ST: RefCell<State> = const {
-        RefCell::new(State { page: 0, hover: None, drag: None, grab: None, view: (WIN_W, WIN_H), scroll: 0.0, value: [2, 150, 2, 8], toggles: [false; 19], edits: [null_mut(); 6], choice: [0; CHOICES] })
+        RefCell::new(State { page: 0, hover: None, drag: None, grab: None, view: (WIN_W, WIN_H), scroll: 0.0, value: [2, 150, 2, 8], toggles: [false; 20], edits: [null_mut(); 6], choice: [0; CHOICES] })
     };
 }
 
@@ -589,6 +592,7 @@ fn info_title(i: usize) -> String {
         15 if apps::exact() => return "Apps now  \u{00B7}  speed, and total since the app started".into(),
         15 => return "Apps online now (open connections)".into(),
         17 => return leak::summary().0,
+        38 | 39 => return leakcheck::card(i == 38).0,
         20..=24 => return check::card(i - 20).0,
         25 => return week::card().0,
         30..=37 => return vpnlog::card(i - 30).0,
@@ -607,6 +611,7 @@ fn info_text(i: usize) -> String {
         10 => return outage::summary().1,
         15 => return apps::summary(),
         17 => return leak::summary().1,
+        38 | 39 => return leakcheck::card(i == 38).1,
         20..=24 => return check::card(i - 20).1,
         19 => return vpnlog::time_text(),
         25 => return week::card().1,
@@ -1130,6 +1135,7 @@ unsafe fn apply(hwnd: HWND) {
     cfg.check_updates = toggles[16];
     cfg.show_router = toggles[17];
     cfg.alert_busy = toggles[18];
+    cfg.alert_leak = toggles[19];
     if toggles[6] != autostart_on() {
         set_autostart(toggles[6]); // kept in Windows' startup list, not in the ini
     }
@@ -1471,7 +1477,7 @@ pub unsafe fn open() {
         s.hover = None;
         s.drag = None;
         s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min), snap(3, cfg.see_through)];
-        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch, cfg.tooltips, cfg.alert_weak, cfg.alert_router, cfg.alert_daily, cfg.ks_keep, signin::on(), cfg.alert_weekly, cfg.auto_check, cfg.check_updates, cfg.show_router, cfg.alert_busy];
+        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch, cfg.tooltips, cfg.alert_weak, cfg.alert_router, cfg.alert_daily, cfg.ks_keep, signin::on(), cfg.alert_weekly, cfg.auto_check, cfg.check_updates, cfg.show_router, cfg.alert_busy, cfg.alert_leak];
         s.choice = [cfg.position, cfg.accent, cfg.theme, cfg.open_click as u32, screen_choice(cfg.screen)];
     });
 

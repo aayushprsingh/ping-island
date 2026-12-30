@@ -41,6 +41,7 @@ It is written in Rust with plain Win32 calls. It is one small exe with no instal
 - Kill switch: blocks internet access when the VPN is off, with a list of allowed apps. Works with any VPN that adds a network adapter to Windows (nearly all do; browser extensions and proxies don't)
 - A list of apps that are always blocked
 - A watch for apps that go around the VPN
+- A check whether website lookups (DNS) or IPv6 can go around the VPN
 
 *The networks, addresses and numbers in the pictures are made up.*
 
@@ -68,7 +69,7 @@ It is made for Windows 11.
 
 There is no account, no tracking and no server of its own. It contacts:
 
-- the servers you choose to ping (8.8.8.8 by default) and your router
+- the servers you choose to ping (8.8.8.8 by default) and your router (also its DNS port, without a question, for the leak check)
 - your DNS server, to check that website names work (google.com by default)
 - `ipinfo.io`, to show the VPN's location, only while a VPN is connected
 - `speed.cloudflare.com`, only when you start a speed test
