@@ -8,6 +8,8 @@ const GAP_S: u64 = 120; // not seen connected for longer than this: a new connec
 const FULL: u32 = 43_200; // pings kept per place (a day's worth); then old ones count half
 const ENOUGH: u32 = 100; // pings before a place is ranked
 const SAVE_EVERY_S: u64 = 60;
+const HINT_AFTER_S: u64 = 300; // in one place this long before another is suggested
+const HINT_KNOWN_S: u64 = 30 * 86400; // only places used in the last 30 days
 
 /// What's compared: a location, over one protocol and one network (each can make
 /// the same location better or worse).
@@ -133,7 +135,64 @@ pub fn seen_at(at: At) {
             (p.sum, p.ok, p.lost) = (p.sum / 2, p.ok / 2, p.lost / 2);
         }
     }
+    let hint = faster(&log.places, at.as_ref().unwrap(), p_now(), outage::now());
     write(&mut log);
+    let here = at != was.at;
+    drop(log);
+    suggest(hint, here);
+}
+
+/// The ping of the last minutes: the hint must be true now, not only on average.
+fn p_now() -> Option<i32> {
+    recent_avg(120)
+}
+
+/// A place on this network that is clearly better than `at`, as (place, its ping).
+fn faster(places: &[Place], at: &At, now_ms: Option<i32>, now: u64) -> Option<(At, i32)> {
+    let here = places.iter().find(|p| p.at == *at)?;
+    let (mine, now_ms) = (here.score()?, now_ms?);
+    let best = places
+        .iter()
+        .filter(|p| p.at.net == at.net && p.at != *at && now.saturating_sub(p.last) < HINT_KNOWN_S)
+        .filter_map(|p| Some((p, p.score()?, p.avg()?)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+    let (p, score, ms) = best;
+    let better = |than: f64, it: f64| it <= than * 0.75 && than - it >= 30.0;
+    (better(mine, score) && better(now_ms as f64, ms as f64)).then(|| (p.at.clone(), ms))
+}
+
+/// Shows the hint, once a day at most.
+fn suggest(hint: Option<(At, i32)>, just_moved: bool) {
+    static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+    let long_enough = {
+        let mut since = SINCE.lock().unwrap();
+        if just_moved || since.is_none() {
+            *since = Some(Instant::now());
+        }
+        since.is_some_and(|s| s.elapsed().as_secs() >= HINT_AFTER_S)
+    };
+    let (Some((to, ms)), true) = (hint, long_enough) else { return };
+    let Some(now) = p_now() else { return };
+    let today = outage::stamp(outage::now())[..10].to_string();
+    {
+        let mut cfg = CONFIG.lock().unwrap();
+        if !cfg.alert_place || cfg.hint_day == today || speedtest::busy_within(180) {
+            return;
+        }
+        cfg.hint_day = today;
+        save_config(&cfg);
+    }
+    let here = VPN_LOC.lock().unwrap().as_ref().map(|l| l.place.clone()).unwrap_or_default();
+    push_alert(hint_card(&to, ms, &here, now));
+}
+
+fn hint_card(to: &At, ms: i32, here: &str, now: i32) -> Alert {
+    let town = |s: &str| s.split(',').next().unwrap_or(s).to_string();
+    // The same place over another protocol (or VPN): then that's the difference to name.
+    let proto = VPN_NAME.lock().unwrap().as_ref().and_then(|v| v.protocol).unwrap_or_default();
+    let name = if to.name != here { town(&to.name) } else if to.proto != proto { to.proto.clone() } else { to.vpn.clone() };
+    let title = format!("{name} is usually faster");
+    Alert { title, text: format!("About {ms} ms with it, and {now} ms now."), color: VPN_ON, button: Some("Compare"), sticky: false, step: 0 }
 }
 
 /// A finished speed test (bits per second).
@@ -338,6 +397,27 @@ mod tests {
         assert_eq!(place_mut(&mut l, &at("WireGuard")).ok, 0);
         assert_eq!(place_mut(&mut l, &at("OpenVPN")).ok, 5);
         assert_eq!(l.places.len(), 2);
+    }
+
+    #[test]
+    fn suggests_only_what_is_clearly_faster() {
+        let day = 86400;
+        let p = |name: &str, net: &str, ms: u64, last: u64| Place {
+            at: At { name: name.into(), net: net.into(), ..at("OpenVPN") },
+            sum: ms * 200,
+            ok: 200,
+            last,
+            ..Place::default()
+        };
+        let now = 100 * day;
+        let list = [p("London, GB", "Home", 150, now), p("Frankfurt, DE", "Home", 90, now - day), p("Paris, FR", "Work", 20, now)];
+        let hint = |list: &[Place], ms| faster(list, &list[0].at, Some(ms), now).map(|h| (h.0.name, h.1));
+        assert_eq!(hint(&list, 150), Some(("Frankfurt, DE".into(), 90))); // Paris was on another network
+        assert_eq!(hint(&list, 95), None); // it's fine right now
+        assert_eq!(hint(&[list[0].clone(), p("Oslo, NO", "Home", 130, now)], 150), None); // hardly faster
+        assert_eq!(hint(&[list[0].clone(), p("Oslo, NO", "Home", 60, now - 40 * day)], 150), None); // long ago
+        let few = Place { ok: 20, sum: 20 * 60, ..list[1].clone() };
+        assert_eq!(hint(&[list[0].clone(), few], 150), None); // hardly measured
     }
 
     #[test]

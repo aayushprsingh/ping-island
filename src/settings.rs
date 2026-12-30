@@ -103,6 +103,7 @@ const ROWS: &[Row] = &[
     Row { page: 1, title: "Start with Windows", desc: "Opens when you sign in", ctl: Ctl::Toggle(6) },
     Row { page: 3, title: "VPN dropped", desc: "Drops, and reconnects", ctl: Ctl::Toggle(1) },
     Row { page: 3, title: "VPN leaks", desc: "DNS or IPv6 goes around it", ctl: Ctl::Toggle(19) },
+    Row { page: 3, title: "Faster location", desc: "A VPN location that suits better", ctl: Ctl::Toggle(20) },
     Row { page: 3, title: "Internet down", desc: "Offline, and back online", ctl: Ctl::Toggle(2) },
     Row { page: 3, title: "Websites not loading", desc: "DNS fails, and works again", ctl: Ctl::Toggle(5) },
     Row { page: 3, title: "Slow connection", desc: "Slow for 30 seconds in a row", ctl: Ctl::Toggle(3) },
@@ -251,14 +252,14 @@ struct State {
     view: (f32, f32),  // size of the window's inside (logical pixels)
     scroll: f32,       // how far the cards are scrolled down  // slider being dragged
     value: [u32; 4],
-    toggles: [bool; 20],
+    toggles: [bool; 21],
     edits: [HWND; 6],
     choice: [u32; CHOICES],
 }
 
 thread_local! {
     static ST: RefCell<State> = const {
-        RefCell::new(State { page: 0, hover: None, drag: None, grab: None, view: (WIN_W, WIN_H), scroll: 0.0, value: [2, 150, 2, 8], toggles: [false; 20], edits: [null_mut(); 6], choice: [0; CHOICES] })
+        RefCell::new(State { page: 0, hover: None, drag: None, grab: None, view: (WIN_W, WIN_H), scroll: 0.0, value: [2, 150, 2, 8], toggles: [false; 21], edits: [null_mut(); 6], choice: [0; CHOICES] })
     };
 }
 
@@ -1136,6 +1137,7 @@ unsafe fn apply(hwnd: HWND) {
     cfg.show_router = toggles[17];
     cfg.alert_busy = toggles[18];
     cfg.alert_leak = toggles[19];
+    cfg.alert_place = toggles[20];
     if toggles[6] != autostart_on() {
         set_autostart(toggles[6]); // kept in Windows' startup list, not in the ini
     }
@@ -1477,7 +1479,7 @@ pub unsafe fn open() {
         s.hover = None;
         s.drag = None;
         s.value = [snap(0, cfg.interval_s), snap(1, cfg.warn_ms), snap(2, cfg.graph_min), snap(3, cfg.see_through)];
-        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch, cfg.tooltips, cfg.alert_weak, cfg.alert_router, cfg.alert_daily, cfg.ks_keep, signin::on(), cfg.alert_weekly, cfg.auto_check, cfg.check_updates, cfg.show_router, cfg.alert_busy, cfg.alert_leak];
+        s.toggles = [cfg.bar_traffic, cfg.alert_vpn, cfg.alert_offline, cfg.alert_slow, cfg.alert_windows, cfg.alert_dns, autostart_on(), cfg.kill_switch, cfg.tooltips, cfg.alert_weak, cfg.alert_router, cfg.alert_daily, cfg.ks_keep, signin::on(), cfg.alert_weekly, cfg.auto_check, cfg.check_updates, cfg.show_router, cfg.alert_busy, cfg.alert_leak, cfg.alert_place];
         s.choice = [cfg.position, cfg.accent, cfg.theme, cfg.open_click as u32, screen_choice(cfg.screen)];
     });
 

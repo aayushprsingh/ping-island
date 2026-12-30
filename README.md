@@ -29,7 +29,7 @@ It is written in Rust with plain Win32 calls. It is one small exe with no instal
 - "Where is it slow?" checks the router, VPN or provider, internet and DNS, and says which one is the problem
 - Outage history, with the cause noted automatically
 - Speed test with ping under load, jitter and packet loss
-- Comparison of the VPN locations you use, per protocol and network
+- Comparison of the VPN locations you use, per protocol and network, and a hint when another one is usually faster
 - A report as a .csv file, for example for your internet provider
 
 <p>
