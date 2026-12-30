@@ -13,6 +13,7 @@ mod killswitch;
 mod lan;
 mod leak;
 mod leakcheck;
+mod newapp;
 mod outage;
 mod report;
 mod settings;
@@ -172,6 +173,7 @@ struct Config {
     alert_leak: bool,    // DNS or IPv6 can go around the VPN (see leakcheck)
     alert_place: bool,   // another VPN location is usually faster (see vpnlog)
     hint_day: String,    // the day that was last said
+    alert_newapp: bool,  // an app goes online for the first time (see newapp)
     alert_windows: bool, // also send a Windows notification (hidden by Do not disturb)
     router: String,      // router to ping; empty = the Wi-Fi's gateway
     dns_name: String,    // name looked up to check DNS works
@@ -206,7 +208,7 @@ struct Config {
 }
 
 static CONFIG: Mutex<Config> =
-    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_busy: true, alert_leak: true, alert_place: true, hint_day: String::new(), alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, alert_weak: true, alert_router: true, alert_daily: true, alert_weekly: true, auto_check: true, graph_view: 0, position: 0, screen: 0, more_hosts: [String::new(), String::new()], accent: 0, see_through: 8, theme: 0, speed_single: false, speed_quick: false, kill_switch: false, tooltips: true, set_w: settings::WIN_W as u32, set_h: settings::WIN_H as u32, open_click: false, ks_allow: Vec::new(), ks_block: Vec::new(), ks_keep: false, admin_start: String::new(), check_updates: false, show_router: false, welcome: 1, update_told: String::new() });
+    Mutex::new(Config { host: String::new(), interval_s: 2, warn_ms: 150, vpn_match: String::new(), graph_min: 2, bar_traffic: false, alert_vpn: true, alert_offline: true, alert_slow: false, alert_busy: true, alert_leak: true, alert_place: true, hint_day: String::new(), alert_newapp: true, alert_windows: false, router: String::new(), dns_name: String::new(), alert_dns: true, alert_weak: true, alert_router: true, alert_daily: true, alert_weekly: true, auto_check: true, graph_view: 0, position: 0, screen: 0, more_hosts: [String::new(), String::new()], accent: 0, see_through: 8, theme: 0, speed_single: false, speed_quick: false, kill_switch: false, tooltips: true, set_w: settings::WIN_W as u32, set_h: settings::WIN_H as u32, open_click: false, ks_allow: Vec::new(), ks_block: Vec::new(), ks_keep: false, admin_start: String::new(), check_updates: false, show_router: false, welcome: 1, update_told: String::new() });
 static TRAFFIC: Mutex<VecDeque<(Instant, u64, u64)>> = Mutex::new(VecDeque::new()); // (when, up B/s, down B/s), every second
 static DNS_DOWN: AtomicBool = AtomicBool::new(false); // lookups failing while the ping works
 static PING_THREAD: OnceLock<std::thread::Thread> = OnceLock::new(); // woken early when settings change
@@ -219,6 +221,7 @@ struct Alert {
     button: Option<&'static str>, // a button on the card (the kill switch's "Allow internet")
     sticky: bool, // stays up until clicked or replaced, instead of going after a few seconds
     step: u32,    // a welcome card (see welcome), or 0
+    app: Option<String>, // the program this card's "Block" button is about
 }
 static ALERT_BUTTON: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // the alert card's button, if any
 static ALERT_SECOND: Mutex<[f32; 4]> = Mutex::new([0.0; 4]); // a welcome card's second button
@@ -534,6 +537,7 @@ fn load_config() {
                 "alert_leak" => cfg.alert_leak = v == "1",
                 "alert_place" => cfg.alert_place = v == "1",
                 "hint_day" => cfg.hint_day = v.into(),
+                "alert_newapp" => cfg.alert_newapp = v == "1",
                 "alert_windows" => cfg.alert_windows = v == "1",
                 "router" => cfg.router = v.into(),
                 "dns_name" if !v.is_empty() => cfg.dns_name = v.into(),
@@ -593,9 +597,9 @@ fn apply_config(cfg: Config) {
 
 fn save_config(cfg: &Config) {
     let text = format!(
-        "host={}\nhost2={}\nhost3={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_busy={}\nalert_leak={}\nalert_place={}\nhint_day={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\nalert_weak={}\nalert_router={}\nalert_daily={}\nalert_weekly={}\nauto_check={}\ngraph_view={}\nposition={}\nscreen={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nspeed_quick={}\nkill_switch={}\ntooltips={}\nopen_click={}\nset_w={}\nset_h={}\nks_allow={}\nks_block={}\nks_keep={}\nadmin_start={}\ncheck_updates={}\nshow_router={}\nwelcome={}\nupdate_told={}\n",
+        "host={}\nhost2={}\nhost3={}\ninterval={}\nwarn={}\nvpn_match={}\ngraph={}\nbar_traffic={}\nalert_vpn={}\nalert_offline={}\nalert_slow={}\nalert_busy={}\nalert_leak={}\nalert_place={}\nhint_day={}\nalert_newapp={}\nalert_windows={}\nrouter={}\ndns_name={}\nalert_dns={}\nalert_weak={}\nalert_router={}\nalert_daily={}\nalert_weekly={}\nauto_check={}\ngraph_view={}\nposition={}\nscreen={}\naccent={}\nsee_through={}\ntheme={}\nspeed_single={}\nspeed_quick={}\nkill_switch={}\ntooltips={}\nopen_click={}\nset_w={}\nset_h={}\nks_allow={}\nks_block={}\nks_keep={}\nadmin_start={}\ncheck_updates={}\nshow_router={}\nwelcome={}\nupdate_told={}\n",
         cfg.host, cfg.more_hosts[0], cfg.more_hosts[1], cfg.interval_s, cfg.warn_ms, cfg.vpn_match, cfg.graph_min, cfg.bar_traffic as u8,
-        cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_busy as u8, cfg.alert_leak as u8, cfg.alert_place as u8, cfg.hint_day, cfg.alert_windows as u8, cfg.router,
+        cfg.alert_vpn as u8, cfg.alert_offline as u8, cfg.alert_slow as u8, cfg.alert_busy as u8, cfg.alert_leak as u8, cfg.alert_place as u8, cfg.hint_day, cfg.alert_newapp as u8, cfg.alert_windows as u8, cfg.router,
         cfg.dns_name, cfg.alert_dns as u8, cfg.alert_weak as u8, cfg.alert_router as u8, cfg.alert_daily as u8, cfg.alert_weekly as u8, cfg.auto_check as u8, cfg.graph_view, cfg.position, cfg.screen, cfg.accent, cfg.see_through, cfg.theme, cfg.speed_single as u8, cfg.speed_quick as u8, cfg.kill_switch as u8, cfg.tooltips as u8, cfg.open_click as u8, cfg.set_w, cfg.set_h, cfg.ks_allow.join("|"), cfg.ks_block.join("|"), cfg.ks_keep as u8, cfg.admin_start, cfg.check_updates as u8, cfg.show_router as u8, cfg.welcome, cfg.update_told
     );
     let _ = std::fs::write(config_path(), text);
@@ -897,7 +901,7 @@ fn speed(bps: u64) -> String {
 
 /// Queues a Windows notification (shown from the tray icon by the UI thread).
 fn alert(title: String, text: String, color: u32) {
-    push_alert(Alert { title, text, color, button: None, sticky: false, step: 0 });
+    push_alert(Alert { title, text, color, button: None, sticky: false, step: 0, app: None });
 }
 fn push_alert(al: Alert) {
     ALERTS.lock().unwrap().push(al);
@@ -2782,13 +2786,14 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             if alert_on() {
                 if inside(*ALERT_BUTTON.lock().unwrap(), p) {
-                    let label = SHOWN_ALERT.lock().unwrap().as_ref().and_then(|al| al.button);
+                    let (label, app) = SHOWN_ALERT.lock().unwrap().as_ref().map_or((None, None), |al| (al.button, al.app.clone()));
                     match label {
                         Some("Allow internet") => killswitch::allow_anyway(),
                         Some("Turn on") => killswitch::set(true),
                         Some("Turn off") => killswitch::set(false),
                         Some("Show") => settings::open_at(2), // VPN: the leak checks
                         Some("Compare") => settings::open_at(11), // VPN locations
+                        Some("Block") => app.into_iter().for_each(|a| settings::block(a)),
                         Some("Find out") => settings::open_at(4), // Data: exact app usage
                         Some("Update now") => update::install(),
                         Some("Open page") => update::open_page("/releases/latest"),
@@ -3013,6 +3018,7 @@ fn main() {
         std::thread::spawn(dns_loop);
     std::thread::spawn(apps::apps_loop);
     std::thread::spawn(leak::leak_loop);
+    std::thread::spawn(newapp::newapp_loop);
     std::thread::spawn(leakcheck::leakcheck_loop);
     std::thread::spawn(busy::busy_loop);
     std::thread::spawn(killswitch::killswitch_loop);

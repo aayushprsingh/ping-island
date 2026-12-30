@@ -2,6 +2,10 @@
 
 Versions are numbered MAJOR.MINOR.PATCH: PATCH for fixes and small features, MINOR for big features, MAJOR for a new generation of the app.
 
+## 1.0.10 (2026-12-30)
+
+- "New app online": a card the first time an app uses the internet, with a Block button. It learns your usual apps for 3 days first, without cards. You can turn it off under Alerts.
+
 ## 1.0.9 (2026-12-30)
 
 - A hint when another VPN location is usually clearly faster than the one you're using, judged by the pings you had there on the same network. At most once a day. You can turn it off under Alerts.

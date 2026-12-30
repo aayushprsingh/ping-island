@@ -122,6 +122,7 @@ pub fn confirm() {
             button: Some("Turn off"),
             sticky: true,
             step: 0,
+            app: None,
         }
     } else {
         let text = if !apps::exact() {
@@ -131,7 +132,7 @@ pub fn confirm() {
         } else {
             "Only the VPN goes online."
         };
-        Alert { title: "Turn on kill switch?".into(), text: text.into(), color: SLOW, button: Some("Turn on"), sticky: true, step: 0 }
+        Alert { title: "Turn on kill switch?".into(), text: text.into(), color: SLOW, button: Some("Turn on"), sticky: true, step: 0, app: None }
     };
     push_alert(al);
 }
@@ -269,6 +270,7 @@ fn blocked_alert() {
         button: Some("Allow internet"),
         sticky: true,
             step: 0,
+            app: None,
     });
 }
 
