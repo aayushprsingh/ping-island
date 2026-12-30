@@ -2,6 +2,10 @@
 
 Versions are numbered MAJOR.MINOR.PATCH: PATCH for fixes and small features, MINOR for big features, MAJOR for a new generation of the app.
 
+## 1.0.8 (2026-12-30)
+
+- DNS and IPv6 leak check, on the VPN page: says whether website lookups or IPv6 can go around your VPN, with a card when they do. It sends nothing to the internet. At most it knocks on your own router's DNS port, without asking it anything.
+
 ## 1.0.7 (2026-12-29)
 
 - "Who is using my internet?": when your ping jumps because this PC is downloading or uploading a lot, a card names the app. With exact app usage on it knows for sure; without it, it says "Probably", or that it can't tell. The outage history notes it too. You can turn the card off under Alerts.
