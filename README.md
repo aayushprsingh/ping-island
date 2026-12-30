@@ -8,6 +8,10 @@ It is written in Rust with plain Win32 calls. It is one small exe with no instal
 
 ![The bar when the connection is good, slow and down, the bar with speeds, and the open panel](assets/screenshots/overview.png)
 
+## Download
+
+Get the newest `ping-island-….zip` from the [releases page](https://github.com/afragerami/ping-island/releases/latest), unpack it and start `pingisland.exe`. The app isn't signed yet, so Windows may warn about an unknown publisher, and PCs with Smart App Control on may refuse to run it.
+
 ## What it does
 
 **Bar and panel**
@@ -21,16 +25,19 @@ It is written in Rust with plain Win32 calls. It is one small exe with no instal
 **Alerts**
 - Internet down, VPN dropped, websites not loading, slow connection, router down, weak Wi-Fi
 - The app behind it, when your ping jumps because of a big download or upload
-- An app that goes online for the first time, with a Block button
+- An app that goes online for the first time, with a Block button (it learns your usual apps for 3 days first)
+- DNS or IPv6 going around the VPN
+- Another VPN location that is usually faster, at most once a day
 - Daily and weekly summaries
+- Each one can be turned off, and they can show as normal Windows notifications too
 
-![Two alerts: the kill switch blocking the internet, and the internet being back](assets/screenshots/alerts.png)
+![Six alerts: the kill switch blocking the internet, a DNS leak, the app slowing the connection down, a faster VPN location, a new app online, and the internet being back](assets/screenshots/alerts.png)
 
 **Finding problems**
 - "Where is it slow?" checks the router, VPN or provider, internet and DNS, and says which one is the problem
 - Outage history, with the cause noted automatically
 - Speed test with ping under load, jitter and packet loss
-- Comparison of the VPN locations you use, per protocol and network, and a hint when another one is usually faster
+- Comparison of the VPN locations you use, per protocol and network
 - A report as a .csv file, for example for your internet provider
 
 <p>
@@ -42,7 +49,12 @@ It is written in Rust with plain Win32 calls. It is one small exe with no instal
 - Kill switch: blocks internet access when the VPN is off, with a list of allowed apps. Works with any VPN that adds a network adapter to Windows (nearly all do; browser extensions and proxies don't)
 - A list of apps that are always blocked
 - A watch for apps that go around the VPN
-- A check whether website lookups (DNS) or IPv6 can go around the VPN
+- A check whether website lookups (DNS) or IPv6 can go around the VPN, without sending anything to the internet for it
+
+<p>
+  <img src="assets/screenshots/settings-vpn.png" width="49%" alt="Settings: the VPN page with the DNS and IPv6 leak checks">
+  <img src="assets/screenshots/settings-alerts.png" width="49%" alt="Settings: a switch for each alert">
+</p>
 
 *The networks, addresses and numbers in the pictures are made up.*
 
