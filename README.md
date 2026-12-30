@@ -21,6 +21,7 @@ It is written in Rust with plain Win32 calls. It is one small exe with no instal
 **Alerts**
 - Internet down, VPN dropped, websites not loading, slow connection, router down, weak Wi-Fi
 - The app behind it, when your ping jumps because of a big download or upload
+- An app that goes online for the first time, with a Block button
 - Daily and weekly summaries
 
 ![Two alerts: the kill switch blocking the internet, and the internet being back](assets/screenshots/alerts.png)
