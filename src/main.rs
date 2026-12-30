@@ -13,6 +13,7 @@ mod killswitch;
 mod lan;
 mod leak;
 mod leakcheck;
+mod net;
 mod newapp;
 mod outage;
 mod report;
@@ -39,10 +40,9 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Graphics::GdiPlus::*;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetAdaptersAddresses, IcmpCreateFile, IcmpSendEcho, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
-    GAA_FLAG_SKIP_MULTICAST, ICMP_ECHO_REPLY, IP_ADAPTER_ADDRESSES_LH,
+    GetAdaptersAddresses, IcmpCreateFile, IcmpSendEcho, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
+    ICMP_ECHO_REPLY, IP_ADAPTER_ADDRESSES_LH,
 };
-use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpReadData, WinHttpReceiveResponse,
@@ -678,40 +678,15 @@ unsafe fn vpn_hit(a: &IP_ADAPTER_ADDRESSES_LH, needle: &str) -> bool {
 /// Returns the connected VPN adapter, if any.
 fn detect_vpn(matcher: &str) -> Option<Vpn> {
     let needle = matcher.trim().to_lowercase();
-    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    let mut size: u32 = 16 * 1024;
-    for _ in 0..3 {
-        let mut buf = vec![0u64; size as usize / 8 + 1];
-        let r = unsafe {
-            GetAdaptersAddresses(0, flags, null(), buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH, &mut size)
-        };
-        if r == ERROR_BUFFER_OVERFLOW {
-            continue;
-        }
-        if r != 0 {
-            return None;
-        }
-        let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
-        while !p.is_null() {
-            let a = unsafe { &*p };
-            // Up, has an address, and not loopback (24) or a system tunnel like Teredo (131).
-            if a.OperStatus == IfOperStatusUp && !a.FirstUnicastAddress.is_null() && a.IfType != 24 && a.IfType != 131
-            {
-                let (friendly, desc) = unsafe { (wstr(a.FriendlyName), wstr(a.Description)) };
-                let name = format!("{friendly} {desc}").to_lowercase();
-                if unsafe { vpn_hit(a, &needle) } {
-                    let mut protocol = PROTOCOLS.iter().find(|(k, _)| name.contains(k)).map(|(_, p)| *p);
-                    if protocol.is_none() && a.IfType == 23 {
-                        protocol = Some("Windows VPN"); // built-in VPN (PPP)
-                    }
-                    return Some(Vpn { name: clean_vpn_name(&friendly), protocol });
-                }
-            }
-            p = a.Next;
-        }
-        return None;
+    let list = net::adapters(false);
+    let a = list.up().find(|a| unsafe { vpn_hit(a, &needle) })?;
+    let (friendly, desc) = unsafe { (wstr(a.FriendlyName), wstr(a.Description)) };
+    let name = format!("{friendly} {desc}").to_lowercase();
+    let mut protocol = PROTOCOLS.iter().find(|(k, _)| name.contains(k)).map(|(_, p)| *p);
+    if protocol.is_none() && a.IfType == 23 {
+        protocol = Some("Windows VPN"); // built-in VPN (PPP)
     }
-    None
+    Some(Vpn { name: clean_vpn_name(&friendly), protocol })
 }
 
 // ---- VPN location (HTTPS lookup of the public IP, own thread) ----
@@ -813,31 +788,8 @@ fn location_loop() {
 }
 
 // ---- Upload / download speed (own thread, once a second) ----
-/// Total bytes received and sent by the real network adapters (Wi-Fi, Ethernet...).
-/// Virtual and filter adapters are skipped so VPN traffic isn't counted twice.
-fn total_bytes() -> Option<(u64, u64)> {
-    unsafe {
-        let mut table: *mut MIB_IF_TABLE2 = null_mut();
-        if GetIfTable2(&mut table) != 0 {
-            return None;
-        }
-        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
-        let (mut down, mut up) = (0u64, 0u64);
-        for r in rows {
-            let bits = r.InterfaceAndOperStatusFlags._bitfield;
-            let (hardware, filter) = (bits & 1 != 0, bits & 2 != 0);
-            if hardware && !filter && r.OperStatus == IfOperStatusUp && r.Type != 24 {
-                down += r.InOctets;
-                up += r.OutOctets;
-            }
-        }
-        FreeMibTable(table as *const c_void);
-        Some((down, up))
-    }
-}
-
 fn traffic_loop() {
-    let mut last = total_bytes();
+    let mut last = net::total_bytes();
     if let Some((d, u)) = last {
         usage::catch_up(d, u); // what Windows counted while the widget wasn't running
         usage::SINCE_START_DOWN.store(d, Relaxed);
@@ -848,7 +800,7 @@ fn traffic_loop() {
     let mut ticks = 0u32;
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        let now = total_bytes();
+        let now = net::total_bytes();
         let secs = at.elapsed().as_secs_f64().max(0.1);
         at = Instant::now();
         if let (Some((d0, u0)), Some((d1, u1))) = (last, now) {

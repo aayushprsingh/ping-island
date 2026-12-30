@@ -10,7 +10,6 @@
 use super::*;
 use std::collections::HashSet;
 use std::net::IpAddr;
-use windows_sys::Win32::NetworkManagement::IpHelper::GAA_FLAG_INCLUDE_GATEWAYS;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6};
 
 const CHECK_MS: u64 = 2000;
@@ -58,7 +57,7 @@ pub fn leak_loop() {
             continue;
         };
         WATCHING.store(true, Relaxed);
-        let pinned = host_routes();
+        let mut pinned = None; // only looked up when a connection needs it
         let mut now = HashSet::new();
         for c in apps::connections() {
             let key = (c.v6, c.row);
@@ -70,7 +69,7 @@ pub fn leak_loop() {
             if !outside.contains(&local) || nearby(&remote) {
                 continue; // through the tunnel, or to the local network
             }
-            if pinned.contains(&remote) {
+            if pinned.get_or_insert_with(host_routes).contains(&remote) {
                 continue; // the VPN server itself: the tunnel runs over this connection
             }
             let path = unsafe { apps::exe_path(c.pid) }.unwrap_or_default();
@@ -111,39 +110,20 @@ fn note(app: String, remote: IpAddr, local: IpAddr) {
 /// Addresses of the adapters that lead to the internet without the VPN (Wi-Fi,
 /// Ethernet): None while no VPN is up, as there's nothing to go around then.
 fn outside_addresses(needle: &str) -> Option<HashSet<IpAddr>> {
-    let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    let mut size: u32 = 32 * 1024;
-    for _ in 0..3 {
-        let mut buf = vec![0u64; size as usize / 8 + 1];
-        let r = unsafe { GetAdaptersAddresses(0, flags, null(), buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH, &mut size) };
-        if r == ERROR_BUFFER_OVERFLOW {
-            continue;
-        }
-        if r != 0 {
-            return None;
-        }
-        let (mut vpn, mut outside) = (false, HashSet::new());
-        let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
-        while !p.is_null() {
-            let a = unsafe { &*p };
-            if a.OperStatus == IfOperStatusUp && a.IfType != 24 && a.IfType != 131 && !a.FirstUnicastAddress.is_null() {
-                if unsafe { vpn_hit(a, needle) } {
-                    vpn = true;
-                } else if !a.FirstGatewayAddress.is_null() {
-                    let mut u = a.FirstUnicastAddress;
-                    while !u.is_null() {
-                        if let Some(ip) = unsafe { sock_ip((*u).Address.lpSockaddr) } {
-                            outside.insert(ip);
-                        }
-                        u = unsafe { (*u).Next };
-                    }
-                }
+    let list = net::adapters(false);
+    let (mut vpn, mut outside) = (false, HashSet::new());
+    for a in list.up() {
+        if unsafe { vpn_hit(a, needle) } {
+            vpn = true;
+        } else if !a.FirstGatewayAddress.is_null() {
+            let mut u = a.FirstUnicastAddress;
+            while !u.is_null() {
+                outside.extend(unsafe { sock_ip((*u).Address.lpSockaddr) });
+                u = unsafe { (*u).Next };
             }
-            p = a.Next;
         }
-        return vpn.then_some(outside);
     }
-    None
+    vpn.then_some(outside)
 }
 
 /// Addresses with a route of their own (a /32 or /128). A VPN app adds one for its

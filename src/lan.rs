@@ -8,7 +8,6 @@
 
 use super::*;
 use windows_sys::core::GUID;
-use windows_sys::Win32::NetworkManagement::IpHelper::GAA_FLAG_INCLUDE_GATEWAYS;
 use windows_sys::Win32::NetworkManagement::WiFi::{
     WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory, WlanGetProfileList, WlanOpenHandle, WlanQueryInterface,
     WLAN_INTERFACE_INFO_LIST,
@@ -61,41 +60,21 @@ unsafe fn ipv4_gateway(a: &IP_ADAPTER_ADDRESSES_LH) -> Option<Ipv4Addr> {
 /// The Wi-Fi or Ethernet adapter that leads to the internet (has a gateway), if any:
 /// (kind, adapter id, router address, receive link speed in Mbps).
 fn active_adapter() -> Option<(&'static str, String, Option<Ipv4Addr>, Option<u64>)> {
-    let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    let mut size: u32 = 32 * 1024;
-    for _ in 0..3 {
-        let mut buf = vec![0u64; size as usize / 8 + 1];
-        let r = unsafe {
-            GetAdaptersAddresses(0, flags, null(), buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH, &mut size)
-        };
-        if r == ERROR_BUFFER_OVERFLOW {
-            continue;
+    let mut best = None;
+    for a in net::adapters(false).up().filter(|a| !a.FirstGatewayAddress.is_null()) {
+        let guid = unsafe { std::ffi::CStr::from_ptr(a.AdapterName as *const i8) }.to_string_lossy().to_string();
+        let label = unsafe { format!("{} {}", wstr(a.FriendlyName), wstr(a.Description)) }.to_lowercase();
+        let is_vpn = VPN_WORDS.iter().any(|w| label.contains(w));
+        let gw = unsafe { ipv4_gateway(a) };
+        // Link speed in bits per second; all ones means unknown.
+        let link = (a.ReceiveLinkSpeed > 0 && a.ReceiveLinkSpeed != u64::MAX).then(|| a.ReceiveLinkSpeed / 1_000_000);
+        match a.IfType {
+            71 => return Some(("Wi-Fi", guid, gw, link)), // Wi-Fi wins
+            6 if !is_vpn && best.is_none() => best = Some(("Ethernet", guid, gw, link)),
+            _ => {}
         }
-        if r != 0 {
-            return None;
-        }
-        let mut best: Option<(&'static str, String, Option<Ipv4Addr>, Option<u64>)> = None;
-        let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
-        while !p.is_null() {
-            let a = unsafe { &*p };
-            if a.OperStatus == IfOperStatusUp && !a.FirstGatewayAddress.is_null() {
-                let guid = unsafe { std::ffi::CStr::from_ptr(a.AdapterName as *const i8) }.to_string_lossy().to_string();
-                let label = unsafe { format!("{} {}", wstr(a.FriendlyName), wstr(a.Description)) }.to_lowercase();
-                let is_vpn = VPN_WORDS.iter().any(|w| label.contains(w));
-                let gw = unsafe { ipv4_gateway(a) };
-                // Link speed in bits per second; all ones means unknown.
-                let link = (a.ReceiveLinkSpeed > 0 && a.ReceiveLinkSpeed != u64::MAX).then(|| a.ReceiveLinkSpeed / 1_000_000);
-                match a.IfType {
-                    71 => return Some(("Wi-Fi", guid, gw, link)), // Wi-Fi wins
-                    6 if !is_vpn && best.is_none() => best = Some(("Ethernet", guid, gw, link)),
-                    _ => {}
-                }
-            }
-            p = a.Next;
-        }
-        return best;
     }
-    None
+    best
 }
 
 fn guid_string(g: &GUID) -> String {
