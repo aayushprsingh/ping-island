@@ -2875,12 +2875,14 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             render(hwnd);
         }
         WM_ENDSESSION => {
-            // Windows is shutting down / signing out
-            usage::save();
-            apps::save_today();
-            day::save();
-            vpnlog::save();
-            outage::close_all();
+            // wparam == 0 means the shutdown / sign-out was cancelled.
+            if wparam.0 != 0 {
+                usage::save();
+                apps::save_today();
+                day::save();
+                vpnlog::save();
+                outage::close_all();
+            }
         }
         WM_DESTROY => {
             usage::save();
